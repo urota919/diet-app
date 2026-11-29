@@ -194,6 +194,7 @@ const GEMINI_PREFERRED = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3
 // 選んだモデルが混雑・応答なしのときに順に試す軽量モデル
 const GEMINI_FALLBACK = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-flash-lite-latest'];
 const AI_TIMEOUT_MS = 30000;
+const busyUntil = new Map(); // モデル名 → この時刻まで混雑扱い
 async function geminiFetch(path, body, timeoutMs = AI_TIMEOUT_MS) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -228,10 +229,13 @@ async function geminiJSON({ system, text, image, schema, onStatus }) {
     generationConfig: { responseMimeType: 'application/json', ...(withSchema ? { responseJsonSchema: schema } : {}) },
   });
   // 選んだモデル → 混雑(503/429)・応答なし・提供終了(404)なら軽量モデルへ順に切り替え
-  const models = [...new Set([state.ai.geminiModel, ...GEMINI_FALLBACK])];
+  // 直前に混雑していたモデルは10分間とばして待ち時間を減らす
+  const all = [...new Set([state.ai.geminiModel, ...GEMINI_FALLBACK])];
+  const models = all.filter((m) => !(busyUntil.get(m) > Date.now()));
+  if (!models.length) models.push(...all);
   let data, lastErr;
   for (const [i, model] of models.entries()) {
-    if (i > 0) onStatus?.(`混雑のため別のモデル（${model}）で再試行中…`);
+    if (i > 0 || model !== state.ai.geminiModel) onStatus?.(`混雑のため別のモデル（${model}）で解析中…`);
     const path = `models/${model}:generateContent`;
     try {
       try { data = await geminiFetch(path, body(true)); }
@@ -244,6 +248,7 @@ async function geminiJSON({ system, text, image, schema, onStatus }) {
     } catch (e) {
       lastErr = e;
       if (![404, 429, 500, 503, 504].includes(e.status)) throw e;
+      busyUntil.set(model, Date.now() + 10 * 60 * 1000);
     }
   }
   if (!data) throw lastErr;

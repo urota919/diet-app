@@ -1,5 +1,5 @@
 // オフラインでも開けるようにアプリ本体をキャッシュ
-const CACHE = 'diet-app-v6';
+const CACHE = 'diet-app-v7';
 const ASSETS = ['./', './index.html', './style.css', './app.js', './manifest.json', './icon.svg'];
 
 self.addEventListener('install', (e) => {
