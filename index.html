@@ -202,17 +202,23 @@
 
       <div class="card">
         <div class="card-head"><h2>手入力で記録</h2></div>
-        <form id="meal-form" class="form-row">
+        <form id="meal-form" class="stack" data-enter="next">
           <select id="m-type">
             <option value="朝食">朝食</option>
             <option value="昼食">昼食</option>
             <option value="夕食">夕食</option>
             <option value="間食">間食</option>
           </select>
-          <input type="text" id="m-name" placeholder="料理名（過去の料理は候補に出ます）" list="dish-list" autocomplete="off" required>
-          <input type="text" id="m-kcal" placeholder="kcal" inputmode="numeric" required data-num data-int autocomplete="off">
-          <button class="btn" type="submit">追加</button>
+          <ul id="m-rows" class="m-rows"></ul>
+          <button type="button" class="link-btn left" id="m-add-row">＋ 食べ物を追加</button>
+          <div class="m-foot">
+            <span>合計 <b id="m-total">0</b> kcal</span>
+            <button type="button" class="btn sm" id="m-ai" hidden>✨ AIでカロリーを計算</button>
+          </div>
+          <div id="m-status" class="sub"></div>
+          <button class="btn primary" type="submit">この内容で記録</button>
         </form>
+        <p class="sub">食べ物の名前と数量を入れると、一般的なカロリーを自動で入れます（📖目安）。前に記録した食べ物は、あなたのいつもの値を使います（🍽いつもの）。</p>
         <datalist id="dish-list"></datalist>
         <div class="fav-head" id="freq-head">
           <span class="label">🍽️ よく食べる料理（タップで上の区分に追加）</span>

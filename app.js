@@ -1,3 +1,5 @@
+import { FOODS } from './foods.js';
+
 // ===== データ保存 =====
 const KEY = 'diet-app-v1';
 const defaultState = () => ({
@@ -819,7 +821,7 @@ function renderMeal() {
   ms.sort((a, b) => order.indexOf(a.type) - order.indexOf(b.type));
   $('#meal-list').innerHTML = ms.length
     ? ms.map((m) => `<li>${m.photo ? `<img src="${m.photo}" alt="">` : ''}
-        <div class="grow"><div class="name">${esc(m.name)}</div><div class="meta">${m.type}${m.p != null ? ` ・ P${Math.round(m.p)} F${Math.round(m.f)} C${Math.round(m.c)}` : ''}</div></div>
+        <div class="grow"><div class="name">${esc(m.name)}${m.qty && m.qty !== 1 ? ` ×${m.qty}` : ''}</div><div class="meta">${m.type}${m.unit ? ` ・ ${esc(m.unit)}` : ''}${m.p != null ? ` ・ P${Math.round(m.p)} F${Math.round(m.f)} C${Math.round(m.c)}` : ''}</div></div>
         <div class="val tap" data-edit-meal="${m.id}" title="タップで修正">${Math.round(m.kcal)} kcal</div>
         <button class="star ${isFav(m.name) ? 'on' : ''}" data-fav-meal="${m.id}" aria-label="お気に入り">${isFav(m.name) ? '★' : '☆'}</button>
         <button class="del" data-del-meal="${m.id}" aria-label="削除">×</button></li>`).join('')
@@ -944,9 +946,13 @@ function dishStats() {
   }
   const avg = (arr, k) => { const v = arr.map((m) => m[k]).filter((x) => x != null); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; };
   return [...by.entries()].map(([name, ms]) => {
-    ms.sort((a, b) => b.date.localeCompare(a.date));
-    const recent = ms.slice(0, 5);
-    return { name, count: ms.length, last: ms[0].date, kcal: Math.round(avg(recent, 'kcal')), p: avg(recent, 'p'), f: avg(recent, 'f'), c: avg(recent, 'c') };
+    ms.sort((a, b) => b.date.localeCompare(a.date) || (b.at ?? 0) - (a.at ?? 0));
+    const recent = ms.slice(0, 5).map((m) => {
+      const q = m.qty || 1;
+      return { kcal: m.kcal / q, p: m.p != null ? m.p / q : null, f: m.f != null ? m.f / q : null, c: m.c != null ? m.c / q : null };
+    });
+    const qty = ms[0].qty || 1, per = (k) => { const v = avg(recent, k); return v == null ? null : v * qty; };
+    return { name, count: ms.length, last: ms[0].date, qty, unit: ms[0].unit ?? null, kcal: Math.round(per('kcal')), p: per('p'), f: per('f'), c: per('c') };
   });
 }
 const dishOf = (name) => (name ? dishStats().find((d) => d.name === name.trim()) : null);
@@ -970,6 +976,193 @@ function renderDishes() {
   $('#freq-list').innerHTML = freq.map((d) => `<button class="chip" data-dish="${esc(d.name)}">${esc(d.name)} <small>${d.kcal}kcal</small></button>`).join('');
   $('#dish-list').innerHTML = dishStats().sort((a, b) => b.count - a.count).slice(0, 100)
     .map((d) => `<option value="${esc(d.name)}">約${d.kcal}kcal</option>`).join('');
+}
+
+// ===== 食べ物のカロリー検索（自分の記録 → 内蔵の目安一覧の順） =====
+const normFood = (s) => String(s || '').normalize('NFKC').replace(/\s+/g, '').toLowerCase()
+  .replace(/[ァ-ヶ]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0x60)); // カタカナ→ひらがな
+const FOOD_INDEX = FOODS.map(([name, aliases, unit, kcal, p, f, c]) => ({
+  name, unit, kcal, p, f, c, keys: [name, ...aliases].map(normFood),
+}));
+// 「大盛り」「少なめ」などの量の言葉と、末尾の数量（例: 餃子6個、鶏むね肉200g）を読み取る
+const SIZE_WORDS = [['特盛り', 2], ['特盛', 2], ['大盛り', 1.5], ['大盛', 1.5], ['少なめ', 0.75], ['小盛り', 0.75], ['小盛', 0.75], ['ハーフ', 0.5], ['半分', 0.5]]
+  .map(([w, x]) => [normFood(w), x, w]);
+function parseFoodName(name) {
+  let key = normFood(name), mult = 1, size = '', count = null;
+  const m = key.match(/(\d+(?:\.\d+)?)(個|本|枚|杯|切れ|切|貫|皿|人前|ぱっく|缶|袋|玉|粒|g|ぐらむ)$/);
+  if (m) { count = { n: parseFloat(m[1]), grams: m[2] === 'g' || m[2] === 'ぐらむ' }; key = key.slice(0, -m[0].length); }
+  for (const [w, x, label] of SIZE_WORDS) {
+    if (key.length > w.length && (key.endsWith(w) || key.startsWith(w))) {
+      mult = x; size = label;
+      key = key.endsWith(w) ? key.slice(0, -w.length) : key.slice(w.length);
+      break;
+    }
+  }
+  return { key, mult, size, count };
+}
+// 戻り値: { unit, unitKcal, unitP, unitF, unitC, qty(既定の数量), src, label, partial }
+function lookupFood(name) {
+  const full = normFood(name);
+  if (!full) return null;
+  const { key, mult, size, count } = parseFoodName(name);
+  const sizeNote = size ? ` ×${mult}（${size}）` : '';
+  const scaled = (o, m) => ({ ...o, unitKcal: o.unitKcal * m, unitP: o.unitP != null ? o.unitP * m : null, unitF: o.unitF != null ? o.unitF * m : null, unitC: o.unitC != null ? o.unitC * m : null });
+  // 1) 自分で前に記録した食べ物（入力そのまま → 量の言葉を除いた名前の順）
+  const dishes = dishStats();
+  for (const [k, m] of [[full, 1], [key, mult]]) {
+    const d = dishes.find((x) => normFood(x.name) === k);
+    if (d && d.kcal > 0) {
+      const q = d.qty || 1;
+      const base = { unit: d.unit || '1回分', unitKcal: d.kcal / q, unitP: d.p != null ? d.p / q : null, unitF: d.f != null ? d.f / q : null, unitC: d.c != null ? d.c / q : null };
+      return { ...scaled(base, m), qty: count && !count.grams ? count.n : q, src: 'mine', partial: false,
+        label: `🍽いつもの（${d.count}回記録）${m !== 1 ? sizeNote : ''}` };
+    }
+  }
+  // 2) 内蔵の目安一覧: 名前・別名が完全に一致
+  let hit = FOOD_INDEX.find((x) => x.keys.includes(key)), partial = false;
+  // 3) 一致しなければ、入力の末尾が一覧の正式名と一致するもの（例: えびチャーハン → チャーハン）
+  if (!hit) {
+    let best = 0;
+    for (const x of FOOD_INDEX) { const k = x.keys[0]; if (k.length >= 2 && key.endsWith(k) && k.length > best) { best = k.length; hit = x; } }
+    partial = !!hit;
+  }
+  if (!hit) return null;
+  let qty = 1;
+  if (count) qty = count.grams ? (/^100g/.test(hit.unit) ? count.n / 100 : 1) : count.n;
+  const base = { unit: hit.unit, unitKcal: hit.kcal, unitP: hit.p, unitF: hit.f, unitC: hit.c };
+  return { ...scaled(base, mult), qty, src: 'db', partial,
+    label: `📖目安${partial ? `（「${hit.name}」として計算。AIでより正確にできます）` : ''}${sizeNote}` };
+}
+
+// ===== 手入力: 1行に1つの食べ物 =====
+const blankRow = () => ({ name: '', qty: 1, kcal: null, manual: false, info: null });
+let mRows = [blankRow()];
+const needsAI = (r) => r.name.trim() && !r.manual && (!r.info || r.info.partial);
+const rowKcal = (r) => (r.info ? Math.round(r.info.unitKcal * r.qty) : null);
+function applyLookup(r) {
+  r.info = lookupFood(r.name);
+  if (!r.manual) r.kcal = rowKcal(r);
+}
+function rowSrcHTML(r) {
+  if (!r.name.trim()) return '';
+  if (r.manual) return '✏️手入力';
+  if (r.info) return esc(r.info.label);
+  return '<span class="none">一覧にない食べ物です。カロリーを入力するか「AIでカロリーを計算」を押してください</span>';
+}
+function renderMRows() {
+  $('#m-rows').innerHTML = mRows.map((r, i) => `<li class="m-row" data-r="${i}">
+    <div class="m-line1">
+      <input class="m-name" data-r="${i}" data-k="name" value="${esc(r.name)}" list="dish-list" placeholder="食べ物（例: ご飯、餃子、バナナ）" autocomplete="off">
+      <button type="button" class="del" data-del-row="${i}" aria-label="この行を削除">×</button>
+    </div>
+    <div class="m-line2">
+      <input class="m-qty" data-r="${i}" data-k="qty" value="${r.qty}" inputmode="decimal" data-num autocomplete="off" aria-label="数量">
+      <span class="m-unit">× ${esc(r.info?.unit || '人前')}</span>
+      <input class="m-kcal" data-r="${i}" data-k="kcal" value="${r.kcal ?? ''}" inputmode="numeric" data-num data-int placeholder="kcal" autocomplete="off" aria-label="カロリー"> kcal
+    </div>
+    <div class="m-src">${rowSrcHTML(r)}</div>
+  </li>`).join('');
+  updateMTotals();
+}
+// 入力中の欄のフォーカスを保つため、その行の表示だけ更新する
+function updateMRow(i) {
+  const row = $(`#m-rows [data-r="${i}"].m-row`); if (!row) return;
+  const r = mRows[i];
+  row.querySelector('.m-unit').textContent = `× ${r.info?.unit || '人前'}`;
+  const k = row.querySelector('.m-kcal');
+  if (k !== document.activeElement) k.value = r.kcal ?? '';
+  row.querySelector('.m-src').innerHTML = rowSrcHTML(r);
+  updateMTotals();
+}
+function updateMTotals() {
+  $('#m-total').textContent = mRows.reduce((a, r) => a + (r.kcal ?? 0), 0);
+  $('#m-ai').hidden = !mRows.some(needsAI);
+}
+function addMRow(focus = true) {
+  mRows.push(blankRow());
+  renderMRows();
+  if (focus) $(`#m-rows [data-r="${mRows.length - 1}"][data-k="name"]`)?.focus();
+}
+
+const FOOD_TEXT_SCHEMA = {
+  type: 'object',
+  properties: {
+    items: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          index: { type: 'integer', description: '入力の番号' },
+          unit: { type: 'string', description: '1単位の目安量 例: 1杯(150g)、1個(50g)' },
+          kcal_per_unit: { type: 'number' },
+          protein_g: { type: 'number', description: '1単位あたり' },
+          fat_g: { type: 'number', description: '1単位あたり' },
+          carbs_g: { type: 'number', description: '1単位あたり' },
+        },
+        required: ['index', 'unit', 'kcal_per_unit', 'protein_g', 'fat_g', 'carbs_g'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['items'],
+  additionalProperties: false,
+};
+async function aiCalcRows() {
+  const st = $('#m-status');
+  const targets = mRows.map((r, i) => ({ r, i })).filter(({ r }) => needsAI(r));
+  if (!targets.length) return;
+  if (!aiReady()) { st.textContent = 'AIで計算するには「目標・設定」でAIのAPIキーを設定してください。カロリーを直接入力することもできます。'; return; }
+  const btn = $('#m-ai'); btn.disabled = true;
+  st.textContent = 'AIで計算中…';
+  try {
+    const list = targets.map(({ r }, n) => `${n + 1}. ${r.name.trim()}（数量: ${r.qty}）`).join('\n');
+    const out = await aiJSON({
+      onStatus: (m) => (st.textContent = m),
+      schema: FOOD_TEXT_SCHEMA,
+      system: 'あなたは管理栄養士です。日本で一般的な1人前・1個などの単位を決め、その1単位あたりのカロリーとPFCを日本食品標準成分表や一般的な市販品・外食の値を基準に推定します。',
+      text: `次の食べ物それぞれについて、1単位の目安量と1単位あたりの値を答えてください。数量は参考情報です（計算はアプリ側で行います）。\n${list}`,
+    });
+    let done = 0;
+    for (const it of out.items ?? []) {
+      const t = targets[it.index - 1]; if (!t || !(it.kcal_per_unit >= 0)) continue;
+      t.r.info = { unit: it.unit, unitKcal: it.kcal_per_unit, unitP: it.protein_g, unitF: it.fat_g, unitC: it.carbs_g, qty: t.r.qty, src: 'ai', partial: false, label: '✨AIの推定' };
+      t.r.kcal = rowKcal(t.r);
+      done++;
+    }
+    renderMRows();
+    st.textContent = done ? 'AIで計算しました。数量やカロリーは直せます。' : 'AIから計算結果が得られませんでした。カロリーを直接入力してください。';
+  } catch (e) {
+    console.error(e);
+    st.textContent = apiErrorText(e);
+  } finally { btn.disabled = false; }
+}
+function saveMRows() {
+  const st = $('#m-status');
+  const filled = mRows.filter((r) => r.name.trim());
+  if (!filled.length) { st.textContent = '食べ物の名前を入力してください'; $('#m-rows .m-name')?.focus(); return; }
+  const missing = filled.find((r) => r.kcal == null);
+  if (missing) {
+    st.textContent = `「${missing.name.trim()}」のカロリーがありません。入力するか「AIでカロリーを計算」を押してください`;
+    $(`#m-rows [data-r="${mRows.indexOf(missing)}"][data-k="kcal"]`)?.focus();
+    return;
+  }
+  const type = $('#m-type').value;
+  for (const r of filled) {
+    // PFCは1単位あたりの値×数量。カロリーを手で直した場合は、その比率でPFCも合わせる
+    const base = r.info ? r.info.unitKcal * r.qty : null;
+    const scale = base > 0 ? r.kcal / base : 1;
+    const pfc = (k) => (r.info?.[k] != null ? r.info[k] * r.qty * scale : null);
+    state.meals.push({
+      id: crypto.randomUUID(), date: mealDay, type, name: r.name.trim(), qty: r.qty, unit: r.info?.unit ?? null,
+      kcal: r.kcal, p: pfc('unitP'), f: pfc('unitF'), c: pfc('unitC'), photo: null, at: Date.now(),
+    });
+  }
+  const total = filled.reduce((a, r) => a + r.kcal, 0);
+  save();
+  mRows = [blankRow()];
+  renderMRows(); renderMeal();
+  st.textContent = '';
+  toast(`${type}に${filled.length}品・${total}kcalを記録しました`);
 }
 
 // ===== 解析結果の編集 =====
@@ -1517,25 +1710,44 @@ $('#save-result').addEventListener('click', () => {
   renderMeal();
 });
 $('#m-type').value = guessMealType();
+renderMRows();
 $('#meal-form').addEventListener('submit', (e) => {
   e.preventDefault();
-  const name = $('#m-name').value.trim();
-  const kcal = readNum('#m-kcal', 'カロリー', 0, 10000, { required: true }); if (kcal === undefined) return;
-  // 過去と同じ料理ならPFCも引き継ぐ（kcalの比で調整）
-  const d = dishOf(name), r = d?.kcal ? kcal / d.kcal : null;
-  state.meals.push({ id: crypto.randomUUID(), date: mealDay, type: $('#m-type').value, name, kcal,
-    p: d?.p != null ? d.p * r : null, f: d?.f != null ? d.f * r : null, c: d?.c != null ? d.c * r : null, photo: null, at: Date.now() });
-  save(); $('#m-name').value = ''; $('#m-kcal').value = ''; renderMeal(); toast('追加しました');
+  saveMRows();
 });
-$('#m-name').addEventListener('input', () => {
-  const d = dishOf($('#m-name').value.trim());
-  if (d) $('#m-kcal').value = d.kcal;
+$('#m-rows').addEventListener('input', (e) => {
+  const { r: ri, k } = e.target.dataset; if (ri == null) return;
+  const r = mRows[Number(ri)];
+  if (k === 'name') {
+    r.name = e.target.value;
+    applyLookup(r);
+    // 前に記録した食べ物は、いつもの数量（例: 餃子6個）を初期値にする（数量を自分で変えていなければ）
+    if (r.info && !r.qtyTouched && r.qty !== r.info.qty && r.info.qty > 0) {
+      r.qty = r.info.qty;
+      const q = $(`#m-rows [data-r="${ri}"][data-k="qty"]`); if (q) q.value = r.qty;
+      if (!r.manual) r.kcal = rowKcal(r);
+    }
+  }
+  if (k === 'qty') { r.qtyTouched = true; const q = toNum(e.target.value); r.qty = q > 0 ? q : 1; if (!r.manual) r.kcal = rowKcal(r); }
+  if (k === 'kcal') {
+    const v = toNum(e.target.value, true);
+    if (v == null) { r.manual = false; r.kcal = rowKcal(r); } else { r.manual = true; r.kcal = v; }
+  }
+  updateMRow(Number(ri));
 });
+$('#m-rows').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-del-row]'); if (!b) return;
+  mRows.splice(Number(b.dataset.delRow), 1);
+  if (!mRows.length) mRows.push(blankRow());
+  renderMRows();
+});
+$('#m-add-row').addEventListener('click', () => addMRow());
+$('#m-ai').addEventListener('click', aiCalcRows);
 $('#freq-list').addEventListener('click', (e) => {
   const chip = e.target.closest('[data-dish]'); if (!chip) return;
   const d = dishOf(chip.dataset.dish); if (!d) return;
   const type = $('#m-type').value;
-  state.meals.push({ id: crypto.randomUUID(), date: mealDay, type, name: d.name, kcal: d.kcal, p: d.p, f: d.f, c: d.c, photo: null, at: Date.now() });
+  state.meals.push({ id: crypto.randomUUID(), date: mealDay, type, name: d.name, qty: d.qty, unit: d.unit, kcal: d.kcal, p: d.p, f: d.f, c: d.c, photo: null, at: Date.now() });
   save(); renderMeal(); toast(`${type}に「${d.name}」を追加しました`);
 });
 $('#meal-list').addEventListener('click', (e) => {
@@ -1725,6 +1937,8 @@ document.addEventListener('keydown', (e) => {
     .filter((f) => !f.disabled && f.type !== 'hidden' && f.type !== 'file' && f.offsetParent !== null);
   const i = fields.indexOf(el);
   if (i >= 0 && i < fields.length - 1) { e.preventDefault(); fields[i + 1].focus(); }
+  // 食事の手入力は行を増やしながら入れるので、最後の欄でも送信せずキーボードを閉じるだけ
+  else if (form.dataset.enter === 'next') { e.preventDefault(); el.blur(); }
 });
 
 let resizeTimer;
