@@ -73,7 +73,7 @@
           <div class="habit-row">
             <span class="ic">😴</span>
             <div class="grow"><div class="label">睡眠（昨夜）</div><div class="sub" id="h-sleep-note"></div></div>
-            <input type="number" id="h-sleep" step="0.5" min="0" max="24" inputmode="decimal" placeholder="時間" class="sm-in">
+            <input type="text" id="h-sleep" inputmode="decimal" placeholder="時間" class="sm-in" data-num autocomplete="off">
           </div>
           <div class="habit-row">
             <span class="ic">👣</span>
@@ -81,7 +81,7 @@
               <div class="label">歩数 <span class="sub" id="h-steps-note"></span></div>
               <div class="bar"><div id="h-steps-bar"></div></div>
             </div>
-            <input type="number" id="h-steps" min="0" inputmode="numeric" placeholder="歩" class="sm-in">
+            <input type="text" id="h-steps" inputmode="numeric" placeholder="歩" class="sm-in" data-num data-int autocomplete="off">
           </div>
         </div>
       </div>
@@ -111,8 +111,8 @@
       <div class="card">
         <form id="weight-form" class="form-row">
           <input type="date" id="w-date" required>
-          <input type="number" id="w-kg" step="0.1" min="20" max="300" placeholder="体重 kg" inputmode="decimal" required>
-          <input type="number" id="w-fat" step="0.1" min="1" max="70" placeholder="体脂肪 %" inputmode="decimal">
+          <input type="text" id="w-kg" placeholder="体重 kg" inputmode="decimal" required data-num autocomplete="off">
+          <input type="text" id="w-fat" placeholder="体脂肪 %" inputmode="decimal" data-num autocomplete="off">
           <button class="btn primary" type="submit">記録</button>
         </form>
       </div>
@@ -142,10 +142,10 @@
             <input type="date" id="b-date" required>
           </div>
           <div class="grid-in">
-            <label>ウエスト<input type="number" id="b-waist" step="0.1" inputmode="decimal" placeholder="cm"></label>
-            <label>ヒップ<input type="number" id="b-hip" step="0.1" inputmode="decimal" placeholder="cm"></label>
-            <label>太もも<input type="number" id="b-thigh" step="0.1" inputmode="decimal" placeholder="cm"></label>
-            <label>二の腕<input type="number" id="b-arm" step="0.1" inputmode="decimal" placeholder="cm"></label>
+            <label>ウエスト<input type="text" id="b-waist" inputmode="decimal" placeholder="cm" data-num autocomplete="off"></label>
+            <label>ヒップ<input type="text" id="b-hip" inputmode="decimal" placeholder="cm" data-num autocomplete="off"></label>
+            <label>太もも<input type="text" id="b-thigh" inputmode="decimal" placeholder="cm" data-num autocomplete="off"></label>
+            <label>二の腕<input type="text" id="b-arm" inputmode="decimal" placeholder="cm" data-num autocomplete="off"></label>
           </div>
           <label class="btn file-btn" id="b-photo-label">📷 体型写真を追加（任意）<input type="file" id="b-photo" accept="image/*" capture="environment" hidden></label>
           <button class="btn primary" type="submit">体型を記録</button>
@@ -210,7 +210,7 @@
             <option value="間食">間食</option>
           </select>
           <input type="text" id="m-name" placeholder="料理名（過去の料理は候補に出ます）" list="dish-list" autocomplete="off" required>
-          <input type="number" id="m-kcal" placeholder="kcal" min="0" inputmode="numeric" required>
+          <input type="text" id="m-kcal" placeholder="kcal" inputmode="numeric" required data-num data-int autocomplete="off">
           <button class="btn" type="submit">追加</button>
         </form>
         <datalist id="dish-list"></datalist>
@@ -229,8 +229,8 @@
         <div class="card-head"><h2>運動を記録</h2></div>
         <form id="ex-form" class="form-row">
           <select id="ex-type"></select>
-          <input type="number" id="ex-min" placeholder="分" min="1" inputmode="numeric" required>
-          <input type="number" id="ex-kcal" placeholder="kcal（自動）" min="0" inputmode="numeric">
+          <input type="text" id="ex-min" placeholder="分" inputmode="numeric" required data-num data-int autocomplete="off">
+          <input type="text" id="ex-kcal" placeholder="kcal（自動）" inputmode="numeric" data-num data-int autocomplete="off">
           <button class="btn" type="submit">追加</button>
         </form>
         <div class="sub">消費カロリーは運動強度(METs)×体重×時間で自動計算します。分かる場合は直接入力も可。</div>
@@ -292,9 +292,9 @@
       <div class="card">
         <div class="card-head"><h2>目標</h2></div>
         <form id="goal-form" class="stack">
-          <label>開始体重 (kg)<input type="number" id="g-start" step="0.1" inputmode="decimal" required></label>
+          <label>開始体重 (kg)<input type="text" id="g-start" inputmode="decimal" required data-num autocomplete="off"></label>
           <label>開始日<input type="date" id="g-start-date" required></label>
-          <label>目標体重 (kg)<input type="number" id="g-target" step="0.1" inputmode="decimal" required></label>
+          <label>目標体重 (kg)<input type="text" id="g-target" inputmode="decimal" required data-num autocomplete="off"></label>
           <label>目標日<input type="date" id="g-date" required></label>
           <div id="goal-pace" class="sub"></div>
           <button class="btn primary" type="submit">目標を保存</button>
@@ -304,8 +304,8 @@
       <div class="card">
         <div class="card-head"><h2>プロフィール</h2></div>
         <form id="profile-form" class="stack">
-          <label>身長 (cm)<input type="number" id="p-height" step="0.1" inputmode="decimal"></label>
-          <label>年齢<input type="number" id="p-age" inputmode="numeric"></label>
+          <label>身長 (cm)<input type="text" id="p-height" inputmode="decimal" data-num autocomplete="off"></label>
+          <label>年齢<input type="text" id="p-age" inputmode="numeric" data-num data-int autocomplete="off"></label>
           <label>性別
             <select id="p-sex"><option value="male">男性</option><option value="female">女性</option></select>
           </label>

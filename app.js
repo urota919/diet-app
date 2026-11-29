@@ -38,6 +38,29 @@ function save() {
 }
 
 // ===== ユーティリティ =====
+// 入力された数字を読み取る。全角（７０．５）や「70kg」、整数欄の「8,000」も受け付ける
+function toNum(v, int = false) {
+  if (v == null) return null;
+  let t = String(v).normalize('NFKC').trim();
+  t = int ? t.replace(/[,、，]/g, '') : t.replace(/[、，]/g, '.').replace(/,/g, '.');
+  t = t.replace(/[^\d.\-]/g, '');
+  if (!t || t === '.' || t === '-') return null;
+  const n = parseFloat(t);
+  return Number.isFinite(n) ? n : null;
+}
+const numOf = (sel) => { const el = document.querySelector(sel); return toNum(el.value, el.hasAttribute('data-int')); };
+// 範囲チェックつきで読み取る。不正なら案内してその欄に戻す（undefined を返す）
+function readNum(sel, label, min, max, { required = false } = {}) {
+  const el = document.querySelector(sel), raw = el.value.trim(), n = numOf(sel);
+  if (!raw) {
+    if (!required) return null;
+    toast(`${label}を入力してください`); el.focus(); return undefined;
+  }
+  if (n == null || n < min || n > max) {
+    toast(`${label}は ${min}〜${max} の数字で入力してください`); el.focus(); return undefined;
+  }
+  return n;
+}
 const $ = (s) => document.querySelector(s);
 const pad = (n) => String(n).padStart(2, '0');
 const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -965,7 +988,7 @@ function renderResult() {
     <div class="portion">${PORTIONS.map(([r, l]) => `<button type="button" data-ratio="${r}" data-i="${i}" class="${Math.abs(r - it.ratio) < 0.001 ? 'on' : ''}">${l}</button>`).join('')}</div>
     <div class="res-bottom">
       <span class="meta">${esc(itemMetaText(it))}</span>
-      <input class="kcal-in" type="number" data-i="${i}" data-k="kcal" value="${itemValues(it).kcal}" inputmode="numeric" min="0"> kcal
+      <input class="kcal-in" type="text" data-i="${i}" data-k="kcal" value="${itemValues(it).kcal}" inputmode="numeric" data-num data-int autocomplete="off"> kcal
     </div>
     <div class="usual">${usualHintHTML(it, i)}</div>
   </li>`).join('');
@@ -1080,7 +1103,7 @@ async function receiveSync(file) {
 function applyRemote(remote) {
   const m = mergeState(state, remote);
   state = { ...m.state, ai: state.ai, syncInfo: { ...state.syncInfo, received: Date.now() } };
-  save(); render();
+  save(); refreshAll();
   const n = m.changed();
   toast(n ? `取り込みました（${n}件を追加・更新）` : '取り込みました（新しい記録はありませんでした）');
   return n;
@@ -1279,31 +1302,44 @@ function closeQR() {
 }
 
 // ===== 画面: 設定 =====
+// 表示だけを更新する（入力欄の中身は書き換えないので、入力中に消えない）
 function renderSettings() {
   renderSyncInfo();
-  const g = state.goal, lw = latestWeight();
-  $('#g-start').value = g?.startKg ?? lw?.kg ?? '';
-  $('#g-start-date').value = g?.startDate ?? today();
-  $('#g-target').value = g?.targetKg ?? '';
-  $('#g-date').value = g?.targetDate ?? addDays(today(), 90);
   updatePace();
-  const p = state.profile;
-  $('#p-height').value = p.heightCm ?? '';
-  $('#p-age').value = p.age ?? '';
-  $('#p-sex').value = p.sex;
-  $('#p-activity').value = String(p.activity);
   const b = bmr(), t = tdee(), tk = targetKcal();
   $('#profile-calc').textContent = b ? `基礎代謝 約${Math.round(b)}kcal ・ 消費 約${Math.round(t)}kcal ・ 推奨摂取 ${tk}kcal/日` : '身長・年齢と体重を入れると推奨摂取カロリーを計算します';
-  $('#ai-provider').value = state.ai.provider;
-  $('#ai-key').value = state.ai.apiKey;
-  $('#ai-model').value = state.ai.model;
-  $('#gm-key').value = state.ai.geminiKey;
-  if (!$('#gm-model').options.length) fillGeminiModels([]);
-  showProvider();
+}
+// 保存済みの値を入力欄に入れる。画面を開いたとき・データ取り込み後は全部、
+// 保存ボタンの後はその欄だけ（ほかの欄の未保存の入力を消さないため）
+function fillSettingsForms(parts = ['goal', 'profile', 'ai']) {
+  const set = (sel, v) => { const el = $(sel); if (el !== document.activeElement) el.value = v; };
+  if (parts.includes('goal')) {
+    const g = state.goal, lw = latestWeight();
+    set('#g-start', g?.startKg ?? lw?.kg ?? '');
+    set('#g-start-date', g?.startDate ?? today());
+    set('#g-target', g?.targetKg ?? '');
+    set('#g-date', g?.targetDate ?? addDays(today(), 90));
+  }
+  if (parts.includes('profile')) {
+    const p = state.profile;
+    set('#p-height', p.heightCm ?? '');
+    set('#p-age', p.age ?? '');
+    set('#p-sex', p.sex);
+    set('#p-activity', String(p.activity));
+  }
+  if (parts.includes('ai')) {
+    set('#ai-provider', state.ai.provider);
+    set('#ai-key', state.ai.apiKey);
+    set('#ai-model', state.ai.model);
+    set('#gm-key', state.ai.geminiKey);
+    if (!$('#gm-model').options.length) fillGeminiModels([]);
+    showProvider();
+  }
+  renderSettings();
 }
 function updatePace() {
-  const cur = latestWeight()?.kg ?? Number($('#g-start').value);
-  const tgt = Number($('#g-target').value), date = $('#g-date').value;
+  const cur = latestWeight()?.kg ?? numOf('#g-start');
+  const tgt = numOf('#g-target'), date = $('#g-date').value;
   if (!cur || !tgt || !date) { $('#goal-pace').textContent = ''; return; }
   const days = daysBetween(today(), date);
   if (days <= 0) { $('#goal-pace').textContent = '目標日は今日より後にしてください'; return; }
@@ -1322,11 +1358,23 @@ function go(view) {
   document.querySelectorAll('.tabbar button').forEach((b) => b.classList.toggle('on', b.dataset.view === view));
   $('#page-title').textContent = titles[view];
   render();
+  if (view === 'settings') fillSettingsForms();
   window.scrollTo(0, 0);
 }
 function render() {
   ({ home: renderHome, weight: renderWeight, meal: renderMeal, report: renderReport, settings: renderSettings })[currentView]();
   checkNewBadges();
+}
+// データが外から入れ替わったとき（取り込み・削除）は設定欄も保存済みの値にそろえる
+function refreshAll() {
+  render();
+  if (currentView === 'settings') fillSettingsForms();
+}
+// 画面サイズの変化ではグラフだけ描き直す（スマホのキーボード開閉で入力欄を消さない）
+function redrawCharts() {
+  if (currentView === 'home') drawChart($('#home-chart'), 14, { dots: true });
+  if (currentView === 'weight') drawChart($('#weight-chart'), range);
+  if (currentView === 'report') drawWeekChart($('#wk-chart'), weekStats(weekStart));
 }
 
 // ===== イベント =====
@@ -1336,7 +1384,9 @@ document.querySelectorAll('[data-goto]').forEach((b) => b.addEventListener('clic
 $('#w-date').value = today();
 $('#weight-form').addEventListener('submit', (e) => {
   e.preventDefault();
-  const date = $('#w-date').value, kg = Number($('#w-kg').value), fat = $('#w-fat').value ? Number($('#w-fat').value) : null;
+  const date = $('#w-date').value;
+  const kg = readNum('#w-kg', '体重', 20, 300, { required: true }); if (kg === undefined) return;
+  const fat = readNum('#w-fat', '体脂肪', 1, 70); if (fat === undefined) return;
   state.weights = state.weights.filter((w) => w.date !== date);
   state.weights.push({ date, kg, fat, at: Date.now() });
   if (!state.goal) toast('記録しました。目標も設定してみましょう');
@@ -1380,15 +1430,17 @@ $('#fav-edit').addEventListener('click', () => { favEditing = !favEditing; rende
 // 運動
 $('#ex-type').innerHTML = EXERCISES.map((e) => `<option value="${e.name}">${e.icon} ${e.name}</option>`).join('');
 const updateExPlaceholder = () => {
-  const min = Number($('#ex-min').value);
+  const min = numOf('#ex-min');
   $('#ex-kcal').placeholder = min ? `約${exKcal($('#ex-type').value, min)}kcal` : 'kcal（自動）';
 };
 $('#ex-type').addEventListener('change', updateExPlaceholder);
 $('#ex-min').addEventListener('input', updateExPlaceholder);
 $('#ex-form').addEventListener('submit', (e) => {
   e.preventDefault();
-  const name = $('#ex-type').value, minutes = Number($('#ex-min').value);
-  const kcal = $('#ex-kcal').value ? Number($('#ex-kcal').value) : exKcal(name, minutes);
+  const name = $('#ex-type').value;
+  const minutes = readNum('#ex-min', '運動時間（分）', 1, 1440, { required: true }); if (minutes === undefined) return;
+  const kcalIn = readNum('#ex-kcal', '消費カロリー', 0, 10000); if (kcalIn === undefined) return;
+  const kcal = kcalIn ?? exKcal(name, minutes);
   state.exercises.push({ id: crypto.randomUUID(), date: mealDay, name, minutes, kcal, at: Date.now() });
   save(); $('#ex-min').value = ''; $('#ex-kcal').value = ''; updateExPlaceholder(); renderMeal();
   toast(`${name} ${minutes}分（${kcal}kcal）を記録しました`);
@@ -1414,7 +1466,7 @@ $('#result-items').addEventListener('input', (e) => {
   const it = analyzed[i];
   if (k === 'name') { it.name = e.target.value; updateUsualHint(i); return; }
   // kcalを直接入力したら、量の倍率として扱いPFCも比例させる
-  const v = Number(e.target.value) || 0;
+  const v = toNum(e.target.value, true) ?? 0;
   if (it.base.kcal > 0) it.ratio = v / it.base.kcal; else { it.base.kcal = v; it.ratio = 1; }
   updateItemMeta(i);
 });
@@ -1453,7 +1505,8 @@ $('#save-result').addEventListener('click', () => {
 $('#m-type').value = guessMealType();
 $('#meal-form').addEventListener('submit', (e) => {
   e.preventDefault();
-  const name = $('#m-name').value.trim(), kcal = Number($('#m-kcal').value);
+  const name = $('#m-name').value.trim();
+  const kcal = readNum('#m-kcal', 'カロリー', 0, 10000, { required: true }); if (kcal === undefined) return;
   // 過去と同じ料理ならPFCも引き継ぐ（kcalの比で調整）
   const d = dishOf(name), r = d?.kcal ? kcal / d.kcal : null;
   state.meals.push({ id: crypto.randomUUID(), date: mealDay, type: $('#m-type').value, name, kcal,
@@ -1488,13 +1541,19 @@ $('#day-next').addEventListener('click', () => { if (mealDay < today()) { mealDa
 ['#g-start', '#g-target', '#g-date'].forEach((s) => $(s).addEventListener('input', updatePace));
 $('#goal-form').addEventListener('submit', (e) => {
   e.preventDefault();
-  state.goal = { startKg: Number($('#g-start').value), startDate: $('#g-start-date').value, targetKg: Number($('#g-target').value), targetDate: $('#g-date').value, at: Date.now() };
-  save(); toast('目標を保存しました'); renderSettings();
+  const startKg = readNum('#g-start', '開始体重', 20, 300, { required: true }); if (startKg === undefined) return;
+  const targetKg = readNum('#g-target', '目標体重', 20, 300, { required: true }); if (targetKg === undefined) return;
+  if (!$('#g-start-date').value || !$('#g-date').value) { toast('開始日と目標日を入力してください'); return; }
+  if ($('#g-date').value <= $('#g-start-date').value) { toast('目標日は開始日より後にしてください'); $('#g-date').focus(); return; }
+  state.goal = { startKg, startDate: $('#g-start-date').value, targetKg, targetDate: $('#g-date').value, at: Date.now() };
+  save(); toast('目標を保存しました'); fillSettingsForms(['goal']);
 });
 $('#profile-form').addEventListener('submit', (e) => {
   e.preventDefault();
-  state.profile = { heightCm: Number($('#p-height').value) || null, age: Number($('#p-age').value) || null, sex: $('#p-sex').value, activity: Number($('#p-activity').value), at: Date.now() };
-  save(); toast('プロフィールを保存しました'); renderSettings();
+  const heightCm = readNum('#p-height', '身長', 100, 250); if (heightCm === undefined) return;
+  const age = readNum('#p-age', '年齢', 10, 120); if (age === undefined) return;
+  state.profile = { heightCm, age, sex: $('#p-sex').value, activity: Number($('#p-activity').value), at: Date.now() };
+  save(); toast('プロフィールを保存しました'); fillSettingsForms(['profile']);
 });
 function showProvider() {
   const g = $('#ai-provider').value === 'gemini';
@@ -1554,13 +1613,13 @@ $('#import-input').addEventListener('change', async (e) => {
     const data = JSON.parse(await f.text());
     if (!Array.isArray(data.weights)) throw new Error();
     if (!confirm('現在のデータをバックアップの内容で置き換えますか？')) return;
-    state = { ...defaultState(), ...data, ai: state.ai }; save(); toast('読み込みました'); render();
+    state = { ...defaultState(), ...data, ai: state.ai }; save(); toast('読み込みました'); refreshAll();
   } catch { toast('ファイルの形式が正しくありません'); }
   e.target.value = '';
 });
 $('#reset-btn').addEventListener('click', () => {
   if (confirm('すべての記録と設定を削除します。元に戻せません。よろしいですか？')) {
-    localStorage.removeItem(KEY); state = defaultState(); idb('readwrite', (s) => s.clear()); render(); toast('削除しました');
+    localStorage.removeItem(KEY); state = defaultState(); idb('readwrite', (s) => s.clear()); refreshAll(); toast('削除しました');
   }
 });
 // 習慣
@@ -1568,8 +1627,14 @@ document.querySelectorAll('[data-water]').forEach((b) => b.addEventListener('cli
   setHabit(today(), 'water', Math.max(0, (habit(today()).water ?? 0) + Number(b.dataset.water)));
   renderHabits(); checkNewBadges();
 }));
-$('#h-sleep').addEventListener('change', (e) => { setHabit(today(), 'sleep', e.target.value === '' ? null : Number(e.target.value)); renderHabits(); renderAdvice(); });
-$('#h-steps').addEventListener('change', (e) => { setHabit(today(), 'steps', e.target.value === '' ? null : Number(e.target.value)); renderHabits(); checkNewBadges(); });
+$('#h-sleep').addEventListener('change', () => {
+  const v = readNum('#h-sleep', '睡眠時間', 0, 24); if (v === undefined) return;
+  setHabit(today(), 'sleep', v); renderHabits(); renderAdvice();
+});
+$('#h-steps').addEventListener('change', () => {
+  const v = readNum('#h-steps', '歩数', 0, 200000); if (v === undefined) return;
+  setHabit(today(), 'steps', v == null ? null : Math.round(v)); renderHabits(); checkNewBadges();
+});
 
 // 体型
 $('#b-date').value = today();
@@ -1581,8 +1646,11 @@ $('#b-photo').addEventListener('change', async (e) => {
 });
 $('#body-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const num = (id) => ($(id).value ? Number($(id).value) : null);
-  const vals = { waist: num('#b-waist'), hip: num('#b-hip'), thigh: num('#b-thigh'), arm: num('#b-arm') };
+  const vals = {};
+  for (const [k, label] of [['waist', 'ウエスト'], ['hip', 'ヒップ'], ['thigh', '太もも'], ['arm', '二の腕']]) {
+    const v = readNum(`#b-${k}`, label, 5, 250); if (v === undefined) return;
+    vals[k] = v;
+  }
   if (!bodyPhoto && Object.values(vals).every((v) => v == null)) { toast('サイズか写真を入力してください'); return; }
   const id = crypto.randomUUID();
   let photoId = null;
@@ -1624,8 +1692,34 @@ $('#qr-done').addEventListener('click', () => {
   save(); renderSyncInfo(); closeQR(); toast('送信済みにしました');
 });
 
+// 数字欄は確定時に半角へ整える（全角で入力しても見た目もそろう）
+document.addEventListener('change', (e) => {
+  const el = e.target;
+  if (!el.matches?.('[data-num]') || !el.value.trim()) return;
+  const n = toNum(el.value, el.hasAttribute('data-int'));
+  if (n != null) el.value = String(n);
+}, true);
+// 決定・Enterキーでは送信せず次の欄へ進む（最後の欄でだけ送信）。日本語変換の確定は除く
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+  const el = e.target;
+  if (!(el instanceof HTMLInputElement) || ['submit', 'button', 'file', 'checkbox', 'radio'].includes(el.type)) return;
+  const form = el.form;
+  if (!form) { e.preventDefault(); el.blur(); return; } // フォーム外（水分・睡眠・歩数など）は確定だけ
+  const fields = [...form.querySelectorAll('input, select, textarea')]
+    .filter((f) => !f.disabled && f.type !== 'hidden' && f.type !== 'file' && f.offsetParent !== null);
+  const i = fields.indexOf(el);
+  if (i >= 0 && i < fields.length - 1) { e.preventDefault(); fields[i + 1].focus(); }
+});
+
 let resizeTimer;
-window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(render, 150); });
+let lastWidth = window.innerWidth;
+window.addEventListener('resize', () => {
+  // キーボードの開閉は高さだけが変わるので無視し、幅が変わったときだけグラフを描き直す
+  if (window.innerWidth === lastWidth) return;
+  lastWidth = window.innerWidth;
+  clearTimeout(resizeTimer); resizeTimer = setTimeout(redrawCharts, 150);
+});
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js');
 go('home');
