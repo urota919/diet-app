@@ -12,7 +12,7 @@ const defaultState = () => ({
   badgesSeen: [],
   goal: null,    // {startKg, startDate, targetKg, targetDate}
   profile: { heightCm: null, age: null, sex: 'male', activity: 1.375 },
-  ai: { provider: 'gemini', apiKey: '', model: 'claude-opus-5-5', geminiKey: '', geminiModel: 'gemini-3.8-flash' },
+  ai: { provider: 'gemini', apiKey: '', model: 'claude-opus-5-5', geminiKey: '', geminiModel: 'gemini-3.5-flash-lite' },
 });
 let state = load();
 function isClaudeKey(k) { return String(k).startsWith('sk-ant'); }
@@ -162,15 +162,15 @@ const NO_KEY_MSG = '先に「目標・設定」でAIのAPIキーを設定して�
 const apiError = (status, message) => Object.assign(new Error(message), { status });
 
 // system: 指示, text: 本文, image: base64 JPEG(任意), schema: 出力JSONのスキーマ
-async function aiJSON({ system, text, image, schema }) {
+async function aiJSON({ system, text, image, schema, onStatus }) {
   if (!aiReady()) throw Object.assign(new Error(NO_KEY_MSG), { noKey: true });
-  return state.ai.provider === 'gemini' ? geminiJSON({ system, text, image, schema }) : claudeJSON({ system, text, image, schema });
+  return state.ai.provider === 'gemini' ? geminiJSON({ system, text, image, schema, onStatus }) : claudeJSON({ system, text, image, schema });
 }
 
 async function claudeJSON({ system, text, image, schema }) {
   const { default: Anthropic } = await import('https://esm.sh/@anthropic-ai/sdk');
   // 個人用アプリのためブラウザから直接呼び出す（キーはこの端末にのみ保存）
-  const client = new Anthropic({ apiKey: state.ai.apiKey, dangerouslyAllowBrowser: true });
+  const client = new Anthropic({ apiKey: state.ai.apiKey, dangerouslyAllowBrowser: true, timeout: 90000, maxRetries: 1 });
   const content = [
     ...(image ? [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: image } }] : []),
     { type: 'text', text },
@@ -190,13 +190,25 @@ async function claudeJSON({ system, text, image, schema }) {
 }
 
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
-const GEMINI_PREFERRED = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'];
-async function geminiFetch(path, body) {
-  const res = await fetch(`${GEMINI_BASE}/${path}`, {
-    method: body ? 'POST' : 'GET',
-    headers: { 'content-type': 'application/json', 'x-goog-api-key': state.ai.geminiKey },
-    body: body ? JSON.stringify(body) : undefined,
-  });
+const GEMINI_PREFERRED = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.6-flash'];
+// 選んだモデルが混雑・応答なしのときに順に試す軽量モデル
+const GEMINI_FALLBACK = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-flash-lite-latest'];
+const AI_TIMEOUT_MS = 30000;
+async function geminiFetch(path, body, timeoutMs = AI_TIMEOUT_MS) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  let res;
+  try {
+    res = await fetch(`${GEMINI_BASE}/${path}`, {
+      method: body ? 'POST' : 'GET',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': state.ai.geminiKey },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: ctrl.signal,
+    });
+  } catch (e) {
+    if (e.name === 'AbortError') throw Object.assign(apiError(504, 'AIの応答がありませんでした'), { timeout: true });
+    throw apiError(0, 'ネットワークに接続できませんでした');
+  } finally { clearTimeout(timer); }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const msg = data.error?.message || res.statusText;
@@ -205,7 +217,7 @@ async function geminiFetch(path, body) {
   }
   return data;
 }
-async function geminiJSON({ system, text, image, schema }) {
+async function geminiJSON({ system, text, image, schema, onStatus }) {
   const parts = [...(image ? [{ inlineData: { mimeType: 'image/jpeg', data: image } }] : []), { text }];
   const body = (withSchema) => ({
     systemInstruction: { parts: [{ text: system }] },
@@ -215,14 +227,26 @@ async function geminiJSON({ system, text, image, schema }) {
     }],
     generationConfig: { responseMimeType: 'application/json', ...(withSchema ? { responseJsonSchema: schema } : {}) },
   });
-  const path = `models/${state.ai.geminiModel}:generateContent`;
-  let data;
-  try { data = await geminiFetch(path, body(true)); }
-  catch (e) {
-    // モデルがスキーマ指定に未対応なら、プロンプトでの指定に切り替えて再試行
-    if (e.status !== 400) throw e;
-    data = await geminiFetch(path, body(false));
+  // 選んだモデル → 混雑(503/429)・応答なし・提供終了(404)なら軽量モデルへ順に切り替え
+  const models = [...new Set([state.ai.geminiModel, ...GEMINI_FALLBACK])];
+  let data, lastErr;
+  for (const [i, model] of models.entries()) {
+    if (i > 0) onStatus?.(`混雑のため別のモデル（${model}）で再試行中…`);
+    const path = `models/${model}:generateContent`;
+    try {
+      try { data = await geminiFetch(path, body(true)); }
+      catch (e) {
+        // モデルがスキーマ指定に未対応なら、プロンプトでの指定に切り替えて再試行
+        if (e.status !== 400) throw e;
+        data = await geminiFetch(path, body(false));
+      }
+      break;
+    } catch (e) {
+      lastErr = e;
+      if (![404, 429, 500, 503, 504].includes(e.status)) throw e;
+    }
   }
+  if (!data) throw lastErr;
   if (data.promptFeedback?.blockReason) throw new Error('この内容は解析できませんでした');
   const cand = data.candidates?.[0];
   if (!cand) throw new Error('AIから応答がありませんでした');
@@ -246,7 +270,8 @@ async function loadGeminiModels() {
 function fillGeminiModels(models) {
   const list = models.length ? models : GEMINI_PREFERRED.map((id) => ({ id, label: id }));
   const sel = $('#gm-model');
-  sel.innerHTML = list.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}${m.label !== m.id ? ` (${esc(m.id)})` : ''}</option>`).join('');
+  const tag = (id) => (id === GEMINI_PREFERRED[0] ? '【おすすめ・高速】' : '');
+  sel.innerHTML = list.map((m) => `<option value="${esc(m.id)}">${tag(m.id)}${esc(m.label)}${m.label !== m.id ? ` (${esc(m.id)})` : ''}</option>`).join('');
   if (list.some((m) => m.id === state.ai.geminiModel)) sel.value = state.ai.geminiModel;
 }
 
@@ -256,6 +281,9 @@ function apiErrorText(e) {
   return s === 401 ? 'APIキーが正しくありません'
     : s === 403 ? 'このキーでは利用できません（キーの権限・制限を確認してください）'
     : s === 429 ? '利用上限に達したか混み合っています。少し待って再度お試しください'
+    : s === 503 || s === 529 ? 'AIが混み合っています。少し時間をおいて再度お試しください'
+    : s === 504 || e?.timeout ? 'AIの応答がありませんでした（混雑の可能性）。少し時間をおいて再度お試しください'
+    : s === 0 ? 'ネットワークに接続できませんでした'
     : s === 404 ? '選択したモデルが利用できません（設定でモデルを変更してください）'
     : `エラー: ${e.message || e}`;
 }
@@ -590,6 +618,7 @@ async function askAdvice() {
   try {
     const data = recentSummary(addDays(today(), -13), today());
     const out = await aiJSON({
+      onStatus: (m) => (st.textContent = m),
       schema: ADVICE_SCHEMA, system: COACH_SYSTEM,
       text: `以下は直近2週間の記録です（今日は${today()}）。3〜4個のアドバイスをください。${q ? `\n特に次の相談に答えてください: ${q}` : ''}\n\n${JSON.stringify(data)}`,
     });
@@ -701,6 +730,7 @@ async function askReport() {
   try {
     const s = weekStats(ws);
     const out = await aiJSON({
+      onStatus: (m) => (st.textContent = m),
       schema: REPORT_SCHEMA, system: COACH_SYSTEM,
       text: `${md(ws)}〜${md(addDays(ws, 6))} の1週間を振り返ってください。前週の平均体重は ${s.prevAvgW?.toFixed(1) ?? '不明'}kg です。\n\n${JSON.stringify(recentSummary(ws, addDays(ws, 6)))}`,
     });
@@ -832,10 +862,11 @@ const FOOD_SCHEMA = {
 async function analyzePhoto() {
   if (!aiReady()) { toast(NO_KEY_MSG); return; }
   const btn = $('#analyze-btn'), st = $('#analyze-status');
-  btn.disabled = true; st.textContent = '解析中…（10〜30秒ほどかかります）';
+  btn.disabled = true; st.textContent = '解析中…（数秒〜30秒ほどかかります）';
   try {
     const note = $('#photo-note').value.trim();
     const out = await aiJSON({
+      onStatus: (m) => (st.textContent = m),
       schema: FOOD_SCHEMA,
       system: 'あなたは管理栄養士です。食事写真から料理ごとの量とカロリー・PFCを、日本の一般的な食品成分表を基準に現実的に推定してください。器の大きさや付け合わせ、調味料・油も考慮します。',
       image: photoData.base64,
