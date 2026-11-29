@@ -10,6 +10,8 @@ const defaultState = () => ({
   habits: {},    // { 'YYYY-MM-DD': {water: ml, sleep: 時間, steps} }
   body: [],      // {id, date, waist, hip, thigh, arm, photoId}  写真本体は IndexedDB
   badgesSeen: [],
+  deleted: {},   // 削除の記録（同期で削除を反映するため） { 'm:<id>': 削除時刻 }
+  syncInfo: {},  // この端末の同期履歴（同期ファイルには含めない）
   goal: null,    // {startKg, startDate, targetKg, targetDate}
   profile: { heightCm: null, age: null, sex: 'male', activity: 1.375 },
   ai: { provider: 'gemini', apiKey: '', model: 'claude-opus-5-5', geminiKey: '', geminiModel: 'gemini-3.5-flash-lite' },
@@ -132,7 +134,7 @@ function exKcal(name, minutes) {
 const HABIT_GOAL = { water: 2000, sleep: 7, steps: 8000 };
 const habit = (date) => state.habits[date] ?? {};
 function setHabit(date, k, v) {
-  state.habits[date] = { ...habit(date), [k]: v };
+  state.habits[date] = { ...habit(date), [k]: v, at: Date.now() };
   save();
 }
 
@@ -627,7 +629,7 @@ async function askAdvice() {
       schema: ADVICE_SCHEMA, system: COACH_SYSTEM,
       text: `以下は直近2週間の記録です（今日は${today()}）。3〜4個のアドバイスをください。${q ? `\n特に次の相談に答えてください: ${q}` : ''}\n\n${JSON.stringify(data)}`,
     });
-    state.advice = { ...out, date: today(), question: q };
+    state.advice = { ...out, date: today(), question: q, at: Date.now() };
     save(); renderAdvice(); st.textContent = '';
   } catch (e) { console.error(e); st.textContent = apiErrorText(e); }
   finally { btn.disabled = false; }
@@ -739,7 +741,7 @@ async function askReport() {
       schema: REPORT_SCHEMA, system: COACH_SYSTEM,
       text: `${md(ws)}〜${md(addDays(ws, 6))} の1週間を振り返ってください。前週の平均体重は ${s.prevAvgW?.toFixed(1) ?? '不明'}kg です。\n\n${JSON.stringify(recentSummary(ws, addDays(ws, 6)))}`,
     });
-    state.reports[ws] = { ...out, createdAt: today() };
+    state.reports[ws] = { ...out, createdAt: today(), at: Date.now() };
     save(); st.textContent = '';
     if (weekStart === ws) renderReport();
   } catch (e) { console.error(e); st.textContent = apiErrorText(e); }
@@ -781,7 +783,7 @@ function renderMeal() {
   $('#meal-list').innerHTML = ms.length
     ? ms.map((m) => `<li>${m.photo ? `<img src="${m.photo}" alt="">` : ''}
         <div class="grow"><div class="name">${esc(m.name)}</div><div class="meta">${m.type}${m.p != null ? ` ・ P${Math.round(m.p)} F${Math.round(m.f)} C${Math.round(m.c)}` : ''}</div></div>
-        <div class="val">${Math.round(m.kcal)} kcal</div>
+        <div class="val tap" data-edit-meal="${m.id}" title="タップで修正">${Math.round(m.kcal)} kcal</div>
         <button class="star ${isFav(m.name) ? 'on' : ''}" data-fav-meal="${m.id}" aria-label="お気に入り">${isFav(m.name) ? '★' : '☆'}</button>
         <button class="del" data-del-meal="${m.id}" aria-label="削除">×</button></li>`).join('')
     : '<li class="empty-msg">この日の食事記録はありません</li>';
@@ -790,6 +792,7 @@ function renderMeal() {
       <div class="val down">-${Math.round(x.kcal)} kcal</div>
       <button class="del" data-del-ex="${x.id}" aria-label="削除">×</button></li>`).join('');
   renderFavs();
+  renderDishes();
 }
 
 // ===== お気に入り =====
@@ -807,9 +810,10 @@ function renderFavs() {
 function toggleFav(meal) {
   if (isFav(meal.name)) {
     state.favorites = state.favorites.filter((f) => f.name !== meal.name);
+    tomb('f:' + meal.name);
     toast('お気に入りから外しました');
   } else {
-    state.favorites.push({ id: crypto.randomUUID(), name: meal.name, kcal: meal.kcal, p: meal.p, f: meal.f, c: meal.c });
+    state.favorites.push({ id: crypto.randomUUID(), name: meal.name, kcal: meal.kcal, p: meal.p, f: meal.f, c: meal.c, at: Date.now() });
     toast(`「${meal.name}」をお気に入りに追加しました`);
   }
   save(); renderMeal();
@@ -875,30 +879,207 @@ async function analyzePhoto() {
       schema: FOOD_SCHEMA,
       system: 'あなたは管理栄養士です。食事写真から料理ごとの量とカロリー・PFCを、日本の一般的な食品成分表を基準に現実的に推定してください。器の大きさや付け合わせ、調味料・油も考慮します。',
       image: photoData.base64,
-      text: `この食事のカロリーを推定してください。${note ? `\n補足: ${note}` : ''}`,
+      text: `この食事のカロリーを推定してください。${note ? `\n補足: ${note}` : ''}${dishHintText()}`,
     });
     if (!out.is_food || !out.items.length) { st.textContent = '食べ物が写っていないようです。別の写真でお試しください。'; return; }
-    analyzed = out.items.map((i) => ({ ...i }));
+    analyzed = out.items.map((i) => ({
+      name: i.name, amount: i.amount, ratio: 1,
+      base: { kcal: i.kcal, p: i.protein_g, f: i.fat_g, c: i.carbs_g },
+    }));
     $('#result-comment').textContent = out.comment;
     $('#result-type').value = guessMealType();
     renderResult();
     $('#analyze-result').hidden = false;
-    st.textContent = '量や数値はタップして修正できます';
+    st.textContent = '量はボタンで、数値は直接入力で直せます';
   } catch (e) {
     console.error(e);
     st.textContent = apiErrorText(e);
   } finally { btn.disabled = !photoData; }
 }
+// ===== 料理の学習（過去の記録から「いつもの量・カロリー」を覚える） =====
+// 同じ名前の料理の直近5回の平均。写真解析後に自分で直した値もここに反映される
+function dishStats() {
+  const by = new Map();
+  for (const m of state.meals) {
+    const name = (m.name || '').trim(); if (!name) continue;
+    if (!by.has(name)) by.set(name, []);
+    by.get(name).push(m);
+  }
+  const avg = (arr, k) => { const v = arr.map((m) => m[k]).filter((x) => x != null); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; };
+  return [...by.entries()].map(([name, ms]) => {
+    ms.sort((a, b) => b.date.localeCompare(a.date));
+    const recent = ms.slice(0, 5);
+    return { name, count: ms.length, last: ms[0].date, kcal: Math.round(avg(recent, 'kcal')), p: avg(recent, 'p'), f: avg(recent, 'f'), c: avg(recent, 'c') };
+  });
+}
+const dishOf = (name) => (name ? dishStats().find((d) => d.name === name.trim()) : null);
+function frequentDishes(n = 8) {
+  const from = addDays(today(), -90);
+  return dishStats()
+    .filter((d) => d.count >= 2 && d.last >= from)
+    .sort((a, b) => b.count - a.count || b.last.localeCompare(a.last))
+    .slice(0, n);
+}
+// 写真解析のときにAIへ渡す「このユーザーのいつもの料理」
+function dishHintText() {
+  const list = frequentDishes(15);
+  if (!list.length) return '';
+  const lines = list.map((d) => `- ${d.name}: 約${d.kcal}kcal${d.p != null ? `（P${Math.round(d.p)} F${Math.round(d.f)} C${Math.round(d.c)}）` : ''}`).join('\n');
+  return `\n\n参考: このユーザーがよく食べる料理と、本人が確認した1回分の値です。写真の料理がこの中の料理と同じなら、同じ料理名を使い、この値を基準にしてください（量が明らかに違う場合は調整）。\n${lines}`;
+}
+function renderDishes() {
+  const freq = frequentDishes().filter((d) => !isFav(d.name));
+  $('#freq-head').hidden = !freq.length;
+  $('#freq-list').innerHTML = freq.map((d) => `<button class="chip" data-dish="${esc(d.name)}">${esc(d.name)} <small>${d.kcal}kcal</small></button>`).join('');
+  $('#dish-list').innerHTML = dishStats().sort((a, b) => b.count - a.count).slice(0, 100)
+    .map((d) => `<option value="${esc(d.name)}">約${d.kcal}kcal</option>`).join('');
+}
+
+// ===== 解析結果の編集 =====
+const PORTIONS = [[0.5, '半分'], [0.75, '少なめ'], [1, '普通'], [1.25, '多め'], [1.5, '大盛り'], [2, '2倍']];
+function itemValues(it) {
+  const r = it.ratio;
+  const sc = (v) => (v == null ? null : v * r);
+  return { name: it.name, kcal: Math.round(it.base.kcal * r), p: sc(it.base.p), f: sc(it.base.f), c: sc(it.base.c) };
+}
+function itemMetaText(it) {
+  const v = itemValues(it);
+  const portion = PORTIONS.find(([x]) => Math.abs(x - it.ratio) < 0.001);
+  const amount = it.amount ? `${it.amount}${it.ratio !== 1 ? `（${portion ? portion[1] : `×${it.ratio.toFixed(2)}`}）` : ''}` : '';
+  const pfc = v.p != null ? `P${Math.round(v.p)} F${Math.round(v.f)} C${Math.round(v.c)}` : '';
+  return [amount, pfc].filter(Boolean).join(' ・ ');
+}
+function usualHintHTML(it, i) {
+  const d = dishOf(it.name);
+  if (!d) return '';
+  const now = itemValues(it).kcal;
+  if (Math.abs(d.kcal - now) < 5) return `<span>✓ いつもの値（${d.count}回記録）</span>`;
+  return `<span>いつもは 約${d.kcal}kcal（${d.count}回記録）</span><button type="button" data-use-usual data-i="${i}">いつもの値にする</button>`;
+}
 function renderResult() {
-  $('#result-items').innerHTML = analyzed.map((it, i) => `<li>
-    <div class="grow"><input data-i="${i}" data-k="name" value="${esc(it.name)}"><div class="meta">${esc(it.amount)} ・ P${Math.round(it.protein_g)} F${Math.round(it.fat_g)} C${Math.round(it.carbs_g)}</div></div>
-    <input class="kcal-in" type="number" data-i="${i}" data-k="kcal" value="${Math.round(it.kcal)}" inputmode="numeric">
-    <button class="del" data-del-item="${i}" aria-label="削除">×</button></li>`).join('');
-  $('#result-total').textContent = Math.round(sum(analyzed, 'kcal'));
+  $('#result-items').innerHTML = analyzed.map((it, i) => `<li class="res-item" data-row="${i}">
+    <div class="res-top">
+      <input data-i="${i}" data-k="name" value="${esc(it.name)}" list="dish-list" placeholder="料理名" autocomplete="off">
+      <button class="del" type="button" data-del-item data-i="${i}" aria-label="削除">×</button>
+    </div>
+    <div class="portion">${PORTIONS.map(([r, l]) => `<button type="button" data-ratio="${r}" data-i="${i}" class="${Math.abs(r - it.ratio) < 0.001 ? 'on' : ''}">${l}</button>`).join('')}</div>
+    <div class="res-bottom">
+      <span class="meta">${esc(itemMetaText(it))}</span>
+      <input class="kcal-in" type="number" data-i="${i}" data-k="kcal" value="${itemValues(it).kcal}" inputmode="numeric" min="0"> kcal
+    </div>
+    <div class="usual">${usualHintHTML(it, i)}</div>
+  </li>`).join('');
+  updateTotal();
+}
+// 入力中のフォーカスを保つため、行の一部だけ更新する
+function updateItemMeta(i) {
+  const row = $(`#result-items [data-row="${i}"]`); if (!row) return;
+  const it = analyzed[i];
+  row.querySelector('.meta').textContent = itemMetaText(it);
+  row.querySelectorAll('[data-ratio]').forEach((b) => b.classList.toggle('on', Math.abs(Number(b.dataset.ratio) - it.ratio) < 0.001));
+  row.querySelector('.usual').innerHTML = usualHintHTML(it, i);
+  updateTotal();
+}
+function updateUsualHint(i) {
+  const row = $(`#result-items [data-row="${i}"]`);
+  if (row) row.querySelector('.usual').innerHTML = usualHintHTML(analyzed[i], i);
+}
+function updateTotal() {
+  $('#result-total').textContent = analyzed.reduce((a, it) => a + itemValues(it).kcal, 0);
+}
+
+// ===== パソコン・スマホ間の同期（同期ファイルで手動） =====
+// 各記録の at（更新時刻）を比べて新しい方を残し、deleted の記録で削除も反映する
+function tomb(key) { state.deleted[key] = Date.now(); }
+const atOf = (x) => x?.at ?? 0;
+function mergeState(local, remote) {
+  const deleted = { ...local.deleted };
+  for (const [k, t] of Object.entries(remote.deleted ?? {})) deleted[k] = Math.max(deleted[k] ?? 0, t);
+  let changed = 0;
+  const mergeList = (a = [], b = [], keyOf, prefix) => {
+    const map = new Map(a.map((x) => [keyOf(x), x]));
+    for (const x of b) {
+      const k = keyOf(x), cur = map.get(k);
+      if (!cur || atOf(x) > atOf(cur)) { map.set(k, x); if (!(deleted[prefix + k] >= atOf(x))) changed++; }
+    }
+    return [...map.values()].filter((x) => {
+      const gone = deleted[prefix + keyOf(x)] >= atOf(x);
+      if (gone && a.some((y) => keyOf(y) === keyOf(x))) changed++;
+      return !gone;
+    });
+  };
+  const newer = (a, b) => {
+    if (b && (!a || atOf(b) > atOf(a))) { changed++; return b; }
+    return a;
+  };
+  const mergeMap = (a = {}, b = {}) => {
+    const out = { ...a };
+    for (const [k, v] of Object.entries(b)) out[k] = newer(out[k], v);
+    return out;
+  };
+  return {
+    changed: () => changed,
+    state: {
+      ...local,
+      weights: mergeList(local.weights, remote.weights, (x) => x.date, 'w:'),
+      meals: mergeList(local.meals, remote.meals, (x) => x.id, 'm:'),
+      exercises: mergeList(local.exercises, remote.exercises, (x) => x.id, 'x:'),
+      body: mergeList(local.body, remote.body, (x) => x.id, 'b:'),
+      favorites: mergeList(local.favorites, remote.favorites, (x) => x.name, 'f:'),
+      habits: mergeMap(local.habits, remote.habits),
+      reports: mergeMap(local.reports, remote.reports),
+      goal: newer(local.goal, remote.goal),
+      profile: newer(local.profile, remote.profile),
+      advice: newer(local.advice, remote.advice),
+      badgesSeen: [...new Set([...(local.badgesSeen ?? []), ...(remote.badgesSeen ?? [])])],
+      deleted,
+    },
+  };
+}
+function syncPayload() {
+  const { ai, syncInfo, ...data } = state; // APIキーと端末の情報は送らない
+  return { type: 'diet-app-sync', version: 1, exportedAt: new Date().toISOString(), data };
+}
+const fmtTime = (t) => { const d = new Date(t); return `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+function renderSyncInfo() {
+  const i = state.syncInfo ?? {};
+  $('#sync-info').textContent = [i.sent && `最後に送った: ${fmtTime(i.sent)}`, i.received && `最後に取り込んだ: ${fmtTime(i.received)}`].filter(Boolean).join(' ／ ') || 'まだ同期していません';
+}
+async function sendSync() {
+  const d = new Date();
+  const name = `diet-sync-${ymd(d)}-${pad(d.getHours())}${pad(d.getMinutes())}.json`;
+  const file = new File([JSON.stringify(syncPayload())], name, { type: 'application/json' });
+  const mobile = matchMedia('(pointer: coarse)').matches;
+  try {
+    if (mobile && navigator.canShare?.({ files: [file] })) {
+      await navigator.share({ files: [file], title: 'ダイエット管理 同期ファイル' });
+    } else {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(file); a.download = name; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }
+    state.syncInfo = { ...state.syncInfo, sent: Date.now() }; save(); renderSyncInfo();
+    toast(mobile ? '同期ファイルを送りました' : '同期ファイルを保存しました。もう一方の端末に送ってください');
+  } catch (e) {
+    if (e.name !== 'AbortError') { console.error(e); toast('送れませんでした'); }
+  }
+}
+async function receiveSync(file) {
+  let payload;
+  try { payload = JSON.parse(await file.text()); } catch { toast('ファイルの形式が正しくありません'); return; }
+  // 同期ファイル、またはバックアップファイルを受け付ける
+  const remote = payload?.type === 'diet-app-sync' ? payload.data : payload;
+  if (!remote || !Array.isArray(remote.weights)) { toast('ダイエット管理の同期ファイルではありません'); return; }
+  const m = mergeState(state, remote);
+  state = { ...m.state, ai: state.ai, syncInfo: { ...state.syncInfo, received: Date.now() } };
+  save(); render();
+  const n = m.changed();
+  toast(n ? `取り込みました（${n}件を追加・更新）` : '取り込みました（新しい記録はありませんでした）');
 }
 
 // ===== 画面: 設定 =====
 function renderSettings() {
+  renderSyncInfo();
   const g = state.goal, lw = latestWeight();
   $('#g-start').value = g?.startKg ?? lw?.kg ?? '';
   $('#g-start-date').value = g?.startDate ?? today();
@@ -956,7 +1137,7 @@ $('#weight-form').addEventListener('submit', (e) => {
   e.preventDefault();
   const date = $('#w-date').value, kg = Number($('#w-kg').value), fat = $('#w-fat').value ? Number($('#w-fat').value) : null;
   state.weights = state.weights.filter((w) => w.date !== date);
-  state.weights.push({ date, kg, fat });
+  state.weights.push({ date, kg, fat, at: Date.now() });
   if (!state.goal) toast('記録しました。目標も設定してみましょう');
   else toast(`${md(date)} ${kg.toFixed(1)}kg を記録しました`);
   save(); $('#w-kg').value = ''; $('#w-fat').value = ''; render();
@@ -970,26 +1151,25 @@ $('#range-seg').addEventListener('click', (e) => {
 document.addEventListener('click', (e) => {
   const t = e.target;
   if (t.dataset.delWeight && confirm(`${md(t.dataset.delWeight)} の記録を削除しますか？`)) {
-    state.weights = state.weights.filter((w) => w.date !== t.dataset.delWeight); save(); render();
+    state.weights = state.weights.filter((w) => w.date !== t.dataset.delWeight); tomb('w:' + t.dataset.delWeight); save(); render();
   }
   if (t.dataset.delMeal && confirm('この食事記録を削除しますか？')) {
-    state.meals = state.meals.filter((m) => m.id !== t.dataset.delMeal); save(); render();
+    state.meals = state.meals.filter((m) => m.id !== t.dataset.delMeal); tomb('m:' + t.dataset.delMeal); save(); render();
   }
-  if (t.dataset.delItem != null) { analyzed.splice(Number(t.dataset.delItem), 1); renderResult(); }
   if (t.dataset.delEx && confirm('この運動記録を削除しますか？')) {
-    state.exercises = state.exercises.filter((x) => x.id !== t.dataset.delEx); save(); render();
+    state.exercises = state.exercises.filter((x) => x.id !== t.dataset.delEx); tomb('x:' + t.dataset.delEx); save(); render();
   }
   if (t.dataset.favMeal) toggleFav(state.meals.find((m) => m.id === t.dataset.favMeal));
   const chip = t.closest('[data-fav-id]');
   if (chip) {
     const f = state.favorites.find((x) => x.id === chip.dataset.favId);
     if (favEditing) {
-      state.favorites = state.favorites.filter((x) => x !== f); save();
+      state.favorites = state.favorites.filter((x) => x !== f); tomb('f:' + f.name); save();
       if (!state.favorites.length) favEditing = false;
       renderMeal();
     } else {
       const type = $('#m-type').value;
-      state.meals.push({ id: crypto.randomUUID(), date: mealDay, type, name: f.name, kcal: f.kcal, p: f.p, f: f.f, c: f.c, photo: null });
+      state.meals.push({ id: crypto.randomUUID(), date: mealDay, type, name: f.name, kcal: f.kcal, p: f.p, f: f.f, c: f.c, photo: null, at: Date.now() });
       save(); renderMeal(); toast(`${type}に「${f.name}」を追加しました`);
     }
   }
@@ -1008,7 +1188,7 @@ $('#ex-form').addEventListener('submit', (e) => {
   e.preventDefault();
   const name = $('#ex-type').value, minutes = Number($('#ex-min').value);
   const kcal = $('#ex-kcal').value ? Number($('#ex-kcal').value) : exKcal(name, minutes);
-  state.exercises.push({ id: crypto.randomUUID(), date: mealDay, name, minutes, kcal });
+  state.exercises.push({ id: crypto.randomUUID(), date: mealDay, name, minutes, kcal, at: Date.now() });
   save(); $('#ex-min').value = ''; $('#ex-kcal').value = ''; updateExPlaceholder(); renderMeal();
   toast(`${name} ${minutes}分（${kcal}kcal）を記録しました`);
 });
@@ -1030,17 +1210,40 @@ $('#photo-input').addEventListener('change', async (e) => {
 $('#analyze-btn').addEventListener('click', analyzePhoto);
 $('#result-items').addEventListener('input', (e) => {
   const { i, k } = e.target.dataset; if (i == null) return;
-  analyzed[i][k] = k === 'kcal' ? Number(e.target.value) : e.target.value;
-  $('#result-total').textContent = Math.round(sum(analyzed, 'kcal'));
+  const it = analyzed[i];
+  if (k === 'name') { it.name = e.target.value; updateUsualHint(i); return; }
+  // kcalを直接入力したら、量の倍率として扱いPFCも比例させる
+  const v = Number(e.target.value) || 0;
+  if (it.base.kcal > 0) it.ratio = v / it.base.kcal; else { it.base.kcal = v; it.ratio = 1; }
+  updateItemMeta(i);
+});
+$('#result-items').addEventListener('click', (e) => {
+  const b = e.target.closest('button'); if (!b) return;
+  const i = Number(b.dataset.i);
+  if (b.dataset.ratio) { analyzed[i].ratio = Number(b.dataset.ratio); renderResult(); }
+  if (b.dataset.useUsual != null) {
+    const d = dishOf(analyzed[i].name); if (!d) return;
+    analyzed[i].base = { kcal: d.kcal, p: d.p, f: d.f, c: d.c };
+    analyzed[i].ratio = 1;
+    analyzed[i].amount = 'いつもの量';
+    renderResult(); toast('いつもの値にしました');
+  }
+  if (b.dataset.delItem != null) { analyzed.splice(i, 1); renderResult(); }
+});
+$('#add-item').addEventListener('click', () => {
+  analyzed.push({ name: '', amount: '', ratio: 1, base: { kcal: 0, p: null, f: null, c: null } });
+  renderResult();
+  $(`#result-items [data-i="${analyzed.length - 1}"][data-k="name"]`)?.focus();
 });
 $('#save-result').addEventListener('click', () => {
   if (!analyzed?.length) return;
   const type = $('#result-type').value, date = mealDay;
-  analyzed.forEach((it, idx) => state.meals.push({
-    id: crypto.randomUUID(), date, type, name: it.name, kcal: it.kcal,
-    p: it.protein_g, f: it.fat_g, c: it.carbs_g, photo: idx === 0 ? photoData.thumb : null,
+  const items = analyzed.map(itemValues).filter((v) => v.name.trim());
+  items.forEach((v, idx) => state.meals.push({
+    id: crypto.randomUUID(), date, type, name: v.name.trim(), kcal: v.kcal,
+    p: v.p, f: v.f, c: v.c, photo: idx === 0 ? photoData.thumb : null, at: Date.now(),
   }));
-  save(); toast(`${type}に ${Math.round(sum(analyzed, 'kcal'))}kcal を記録しました`);
+  save(); toast(`${type}に ${Math.round(sum(items, 'kcal'))}kcal を記録しました`);
   analyzed = null; photoData = null;
   $('#analyze-result').hidden = true; $('#photo-preview').hidden = true; $('#photo-hint').hidden = false;
   $('#photo-input').value = ''; $('#photo-note').value = ''; $('#analyze-btn').disabled = true; $('#analyze-status').textContent = '';
@@ -1049,8 +1252,34 @@ $('#save-result').addEventListener('click', () => {
 $('#m-type').value = guessMealType();
 $('#meal-form').addEventListener('submit', (e) => {
   e.preventDefault();
-  state.meals.push({ id: crypto.randomUUID(), date: mealDay, type: $('#m-type').value, name: $('#m-name').value.trim(), kcal: Number($('#m-kcal').value), p: null, f: null, c: null, photo: null });
+  const name = $('#m-name').value.trim(), kcal = Number($('#m-kcal').value);
+  // 過去と同じ料理ならPFCも引き継ぐ（kcalの比で調整）
+  const d = dishOf(name), r = d?.kcal ? kcal / d.kcal : null;
+  state.meals.push({ id: crypto.randomUUID(), date: mealDay, type: $('#m-type').value, name, kcal,
+    p: d?.p != null ? d.p * r : null, f: d?.f != null ? d.f * r : null, c: d?.c != null ? d.c * r : null, photo: null, at: Date.now() });
   save(); $('#m-name').value = ''; $('#m-kcal').value = ''; renderMeal(); toast('追加しました');
+});
+$('#m-name').addEventListener('input', () => {
+  const d = dishOf($('#m-name').value.trim());
+  if (d) $('#m-kcal').value = d.kcal;
+});
+$('#freq-list').addEventListener('click', (e) => {
+  const chip = e.target.closest('[data-dish]'); if (!chip) return;
+  const d = dishOf(chip.dataset.dish); if (!d) return;
+  const type = $('#m-type').value;
+  state.meals.push({ id: crypto.randomUUID(), date: mealDay, type, name: d.name, kcal: d.kcal, p: d.p, f: d.f, c: d.c, photo: null, at: Date.now() });
+  save(); renderMeal(); toast(`${type}に「${d.name}」を追加しました`);
+});
+$('#meal-list').addEventListener('click', (e) => {
+  const el = e.target.closest('[data-edit-meal]'); if (!el) return;
+  const m = state.meals.find((x) => x.id === el.dataset.editMeal); if (!m) return;
+  const v = prompt(`「${m.name}」のカロリーを入力してください（いま ${Math.round(m.kcal)}kcal）\n例: 半分なら ${Math.round(m.kcal / 2)}`, Math.round(m.kcal));
+  if (v == null || v.trim() === '' || isNaN(Number(v))) return;
+  const r = m.kcal > 0 ? Number(v) / m.kcal : 1;
+  m.kcal = Number(v);
+  if (m.p != null) { m.p *= r; m.f *= r; m.c *= r; }
+  m.at = Date.now();
+  save(); render(); toast('修正しました');
 });
 $('#day-prev').addEventListener('click', () => { mealDay = addDays(mealDay, -1); renderMeal(); });
 $('#day-next').addEventListener('click', () => { if (mealDay < today()) { mealDay = addDays(mealDay, 1); renderMeal(); } });
@@ -1058,12 +1287,12 @@ $('#day-next').addEventListener('click', () => { if (mealDay < today()) { mealDa
 ['#g-start', '#g-target', '#g-date'].forEach((s) => $(s).addEventListener('input', updatePace));
 $('#goal-form').addEventListener('submit', (e) => {
   e.preventDefault();
-  state.goal = { startKg: Number($('#g-start').value), startDate: $('#g-start-date').value, targetKg: Number($('#g-target').value), targetDate: $('#g-date').value };
+  state.goal = { startKg: Number($('#g-start').value), startDate: $('#g-start-date').value, targetKg: Number($('#g-target').value), targetDate: $('#g-date').value, at: Date.now() };
   save(); toast('目標を保存しました'); renderSettings();
 });
 $('#profile-form').addEventListener('submit', (e) => {
   e.preventDefault();
-  state.profile = { heightCm: Number($('#p-height').value) || null, age: Number($('#p-age').value) || null, sex: $('#p-sex').value, activity: Number($('#p-activity').value) };
+  state.profile = { heightCm: Number($('#p-height').value) || null, age: Number($('#p-age').value) || null, sex: $('#p-sex').value, activity: Number($('#p-activity').value), at: Date.now() };
   save(); toast('プロフィールを保存しました'); renderSettings();
 });
 function showProvider() {
@@ -1112,7 +1341,7 @@ $('#ai-form').addEventListener('submit', async (e) => {
   }
 });
 $('#export-btn').addEventListener('click', () => {
-  const { ai, ...data } = state; // APIキーは書き出さない
+  const { ai, syncInfo, ...data } = state; // APIキーと端末の情報は書き出さない
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = `diet-backup-${today()}.json`; a.click();
@@ -1157,7 +1386,7 @@ $('#body-form').addEventListener('submit', async (e) => {
   const id = crypto.randomUUID();
   let photoId = null;
   if (bodyPhoto) { photoId = id; await photoPut(id, bodyPhoto); }
-  state.body.push({ id, date: $('#b-date').value, ...vals, photoId });
+  state.body.push({ id, date: $('#b-date').value, ...vals, photoId, at: Date.now() });
   save(); toast('体型を記録しました');
   bodyPhoto = null; $('#b-photo').value = '';
   $('#b-photo-label').classList.remove('has');
@@ -1172,7 +1401,15 @@ $('#compare').addEventListener('click', async (e) => {
   if (!id || !confirm('この体型記録（写真を含む）を削除しますか？')) return;
   const b = state.body.find((x) => x.id === id);
   if (b?.photoId) await photoDel(b.photoId);
-  state.body = state.body.filter((x) => x.id !== id); save(); renderBody();
+  state.body = state.body.filter((x) => x.id !== id); tomb('b:' + id); save(); renderBody();
+});
+
+// 同期
+$('#sync-send').addEventListener('click', sendSync);
+$('#sync-input').addEventListener('change', async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  await receiveSync(f);
+  e.target.value = '';
 });
 
 let resizeTimer;

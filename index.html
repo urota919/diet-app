@@ -184,7 +184,8 @@
         <div id="analyze-status" class="sub"></div>
 
         <div id="analyze-result" hidden>
-          <ul id="result-items" class="list editable"></ul>
+          <ul id="result-items" class="res-list"></ul>
+          <button class="link-btn" id="add-item" type="button">＋ 品目を追加</button>
           <div class="result-total">合計 <b id="result-total">0</b> kcal</div>
           <p id="result-comment" class="sub"></p>
           <div class="form-row">
@@ -208,10 +209,15 @@
             <option value="夕食">夕食</option>
             <option value="間食">間食</option>
           </select>
-          <input type="text" id="m-name" placeholder="料理名" required>
+          <input type="text" id="m-name" placeholder="料理名（過去の料理は候補に出ます）" list="dish-list" autocomplete="off" required>
           <input type="number" id="m-kcal" placeholder="kcal" min="0" inputmode="numeric" required>
           <button class="btn" type="submit">追加</button>
         </form>
+        <datalist id="dish-list"></datalist>
+        <div class="fav-head" id="freq-head">
+          <span class="label">🍽️ よく食べる料理（タップで上の区分に追加）</span>
+        </div>
+        <div id="freq-list" class="chips"></div>
         <div class="fav-head">
           <span class="label">★ お気に入り（タップで上の区分に追加）</span>
           <button class="link-btn" id="fav-edit">編集</button>
@@ -347,6 +353,21 @@
           <button class="btn primary" type="submit">保存</button>
           <div id="ai-status" class="sub"></div>
         </form>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>🔄 パソコンとスマホの同期</h2></div>
+        <ol class="steps">
+          <li>記録した端末で「同期ファイルを送る」</li>
+          <li>LINE・メール・AirDrop・Googleドライブなどで、もう一方の端末にファイルを渡す</li>
+          <li>もう一方の端末で「同期ファイルを取り込む」</li>
+        </ol>
+        <div class="stack">
+          <button class="btn primary" id="sync-send">同期ファイルを送る</button>
+          <label class="btn file-btn">同期ファイルを取り込む<input type="file" id="sync-input" accept=".json,application/json" hidden></label>
+        </div>
+        <p class="sub">取り込むと、両方の記録をまとめます（上書きはしません）。同じ記録は新しく更新した方が残り、削除した記録は相手側でも削除されます。APIキーと体型写真は送りません。</p>
+        <p class="sub" id="sync-info"></p>
       </div>
 
       <div class="card">
