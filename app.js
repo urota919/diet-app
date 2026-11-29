@@ -771,6 +771,20 @@ async function askReport() {
   finally { btn.disabled = false; }
 }
 
+// 目標の開始体重を、開始日の体重の記録としても残す（ホームの現在の体重・グラフ・計算に使われる）
+// 自分で記録した体重は上書きしない。開始日や開始体重を変えたら、以前に自動で入れた記録は入れ替える
+function syncGoalWeight() {
+  const g = state.goal; if (!g?.startKg || !g.startDate) return false;
+  for (const w of state.weights) if (w.fromGoal && w.date !== g.startDate) tomb('w:' + w.date);
+  state.weights = state.weights.filter((w) => !(w.fromGoal && w.date !== g.startDate));
+  const ex = state.weights.find((w) => w.date === g.startDate);
+  if (ex && !ex.fromGoal) return false;
+  if (ex && ex.kg === g.startKg) return false;
+  state.weights = state.weights.filter((w) => w.date !== g.startDate);
+  state.weights.push({ date: g.startDate, kg: g.startKg, fat: null, at: Date.now(), fromGoal: true });
+  return true;
+}
+
 // ===== 画面: 体重 =====
 let range = 30;
 function renderWeight() {
@@ -782,7 +796,7 @@ function renderWeight() {
         const prev = ws[i + 1];
         const d = prev ? w.kg - prev.kg : null;
         return `<li><div class="grow"><div class="name">${md(w.date)} (${'日月火水木金土'[parseD(w.date).getDay()]})</div>
-          <div class="meta">${w.fat ? `体脂肪 ${w.fat}%` : ''} ${d != null ? `<span class="${d > 0 ? 'up' : 'down'}">${d > 0 ? '+' : ''}${d.toFixed(1)}</span>` : ''}</div></div>
+          <div class="meta">${w.fromGoal ? '🎯 目標の開始体重 ' : ''}${w.fat ? `体脂肪 ${w.fat}%` : ''} ${d != null ? `<span class="${d > 0 ? 'up' : 'down'}">${d > 0 ? '+' : ''}${d.toFixed(1)}</span>` : ''}</div></div>
           <div class="val">${w.kg.toFixed(1)} kg</div>
           <button class="del" data-del-weight="${w.date}" aria-label="削除">×</button></li>`;
       }).join('')
@@ -1546,7 +1560,8 @@ $('#goal-form').addEventListener('submit', (e) => {
   if (!$('#g-start-date').value || !$('#g-date').value) { toast('開始日と目標日を入力してください'); return; }
   if ($('#g-date').value <= $('#g-start-date').value) { toast('目標日は開始日より後にしてください'); $('#g-date').focus(); return; }
   state.goal = { startKg, startDate: $('#g-start-date').value, targetKg, targetDate: $('#g-date').value, at: Date.now() };
-  save(); toast('目標を保存しました'); fillSettingsForms(['goal']);
+  const added = syncGoalWeight();
+  save(); toast(added ? '目標を保存し、開始体重を体重の記録にも追加しました' : '目標を保存しました'); fillSettingsForms(['goal']);
 });
 $('#profile-form').addEventListener('submit', (e) => {
   e.preventDefault();
@@ -1722,4 +1737,6 @@ window.addEventListener('resize', () => {
 });
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js');
+// 目標だけ設定して体重の記録がまだない場合は、開始体重を記録として入れる（以前の版で設定した人向け）
+if (state.goal && !state.weights.length && syncGoalWeight()) save();
 go('home');
