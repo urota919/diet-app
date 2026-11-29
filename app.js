@@ -15,16 +15,20 @@ const defaultState = () => ({
   ai: { provider: 'gemini', apiKey: '', model: 'claude-opus-5-5', geminiKey: '', geminiModel: 'gemini-3.8-flash' },
 });
 let state = load();
+function isClaudeKey(k) { return String(k).startsWith('sk-ant'); }
 function load() {
+  let saved;
+  try { saved = JSON.parse(localStorage.getItem(KEY)) ?? {}; }
+  catch { return defaultState(); } // 保存データが壊れている場合のみ初期化
+  const st = { ...defaultState(), ...saved };
+  st.ai = { ...defaultState().ai, ...saved.ai };
+  // AI設定の移行で失敗しても、記録データは必ず残す
   try {
-    const saved = JSON.parse(localStorage.getItem(KEY)) ?? {};
-    const st = { ...defaultState(), ...saved };
-    st.ai = { ...defaultState().ai, ...saved.ai };
     if (!saved.ai?.provider) st.ai.provider = st.ai.apiKey ? 'claude' : 'gemini';
-    // Anthropic欄に入れたGoogleのキー(AIza...)はGemini用に移す
-    if (st.ai.apiKey.startsWith('AIza')) { st.ai.geminiKey ||= st.ai.apiKey; st.ai.apiKey = ''; st.ai.provider = 'gemini'; }
-    return st;
-  } catch { return defaultState(); }
+    // Anthropic欄に入れた他社のキー（Googleは AIza... や AQ. ... など）はGemini用に移す
+    if (st.ai.apiKey && !isClaudeKey(st.ai.apiKey)) { st.ai.geminiKey ||= st.ai.apiKey; st.ai.apiKey = ''; st.ai.provider = 'gemini'; }
+  } catch (e) { console.error(e); }
+  return st;
 }
 function save() {
   try { localStorage.setItem(KEY, JSON.stringify(state)); }
@@ -1057,8 +1061,8 @@ $('#ai-form').addEventListener('submit', async (e) => {
   const st = $('#ai-status');
   const provider = $('#ai-provider').value;
   const gKey = $('#gm-key').value.trim(), cKey = $('#ai-key').value.trim();
-  if (provider === 'claude' && cKey.startsWith('AIza')) { st.textContent = 'これはGoogle（Gemini）のキーです。「使うAI」をGoogle Geminiにしてください'; return; }
-  if (provider === 'gemini' && gKey.startsWith('sk-ant')) { st.textContent = 'これはAnthropic（Claude）のキーです。「使うAI」をAnthropic Claudeにしてください'; return; }
+  if (provider === 'claude' && cKey && !isClaudeKey(cKey)) { st.textContent = 'これはAnthropicのキーではありません（Anthropicのキーは sk-ant- で始まります）。Google AI Studioのキーなら「使うAI」をGoogle Geminiにしてください'; return; }
+  if (provider === 'gemini' && isClaudeKey(gKey)) { st.textContent = 'これはAnthropic（Claude）のキーです。「使うAI」をAnthropic Claudeにしてください'; return; }
   const keyChanged = gKey !== state.ai.geminiKey;
   state.ai = { provider, apiKey: cKey, model: $('#ai-model').value, geminiKey: gKey, geminiModel: $('#gm-model').value || state.ai.geminiModel };
   save(); toast('AI設定を保存しました');
