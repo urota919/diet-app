@@ -12,12 +12,19 @@ const defaultState = () => ({
   badgesSeen: [],
   goal: null,    // {startKg, startDate, targetKg, targetDate}
   profile: { heightCm: null, age: null, sex: 'male', activity: 1.375 },
-  ai: { apiKey: '', model: 'claude-opus-5-5' },
+  ai: { provider: 'gemini', apiKey: '', model: 'claude-opus-5-5', geminiKey: '', geminiModel: 'gemini-3.8-flash' },
 });
 let state = load();
 function load() {
-  try { return { ...defaultState(), ...JSON.parse(localStorage.getItem(KEY)) }; }
-  catch { return defaultState(); }
+  try {
+    const saved = JSON.parse(localStorage.getItem(KEY)) ?? {};
+    const st = { ...defaultState(), ...saved };
+    st.ai = { ...defaultState().ai, ...saved.ai };
+    if (!saved.ai?.provider) st.ai.provider = st.ai.apiKey ? 'claude' : 'gemini';
+    // Anthropic欄に入れたGoogleのキー(AIza...)はGemini用に移す
+    if (st.ai.apiKey.startsWith('AIza')) { st.ai.geminiKey ||= st.ai.apiKey; st.ai.apiKey = ''; st.ai.provider = 'gemini'; }
+    return st;
+  } catch { return defaultState(); }
 }
 function save() {
   try { localStorage.setItem(KEY, JSON.stringify(state)); }
@@ -145,12 +152,25 @@ const photoPut = (id, data) => idb('readwrite', (s) => s.put(data, id));
 const photoGet = (id) => idb('readonly', (s) => s.get(id));
 const photoDel = (id) => idb('readwrite', (s) => s.delete(id));
 
-// ===== Claude API 共通 =====
-async function claudeJSON({ system, content, schema }) {
-  if (!state.ai.apiKey) throw Object.assign(new Error('先に「目標・設定」でAPIキーを設定してください'), { noKey: true });
+// ===== AI 共通（Claude / Gemini） =====
+const aiReady = () => (state.ai.provider === 'gemini' ? !!state.ai.geminiKey : !!state.ai.apiKey);
+const NO_KEY_MSG = '先に「目標・設定」でAIのAPIキーを設定してください';
+const apiError = (status, message) => Object.assign(new Error(message), { status });
+
+// system: 指示, text: 本文, image: base64 JPEG(任意), schema: 出力JSONのスキーマ
+async function aiJSON({ system, text, image, schema }) {
+  if (!aiReady()) throw Object.assign(new Error(NO_KEY_MSG), { noKey: true });
+  return state.ai.provider === 'gemini' ? geminiJSON({ system, text, image, schema }) : claudeJSON({ system, text, image, schema });
+}
+
+async function claudeJSON({ system, text, image, schema }) {
   const { default: Anthropic } = await import('https://esm.sh/@anthropic-ai/sdk');
   // 個人用アプリのためブラウザから直接呼び出す（キーはこの端末にのみ保存）
   const client = new Anthropic({ apiKey: state.ai.apiKey, dangerouslyAllowBrowser: true });
+  const content = [
+    ...(image ? [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: image } }] : []),
+    { type: 'text', text },
+  ];
   const res = await client.beta.messages.create({
     model: state.ai.model,
     max_tokens: 16000,
@@ -164,10 +184,76 @@ async function claudeJSON({ system, content, schema }) {
   if (res.stop_reason === 'max_tokens') throw new Error('応答が長すぎて途中で切れました');
   return JSON.parse(res.content.find((b) => b.type === 'text').text);
 }
+
+const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+const GEMINI_PREFERRED = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'];
+async function geminiFetch(path, body) {
+  const res = await fetch(`${GEMINI_BASE}/${path}`, {
+    method: body ? 'POST' : 'GET',
+    headers: { 'content-type': 'application/json', 'x-goog-api-key': state.ai.geminiKey },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = data.error?.message || res.statusText;
+    // 無効なキーは 400 で返るので 401 扱いにそろえる
+    throw apiError(res.status === 400 && /api key/i.test(msg) ? 401 : res.status, msg);
+  }
+  return data;
+}
+async function geminiJSON({ system, text, image, schema }) {
+  const parts = [...(image ? [{ inlineData: { mimeType: 'image/jpeg', data: image } }] : []), { text }];
+  const body = (withSchema) => ({
+    systemInstruction: { parts: [{ text: system }] },
+    contents: [{
+      role: 'user',
+      parts: withSchema ? parts : [...parts, { text: `\n\n次のJSON Schemaに厳密に従ったJSONだけを出力してください:\n${JSON.stringify(schema)}` }],
+    }],
+    generationConfig: { responseMimeType: 'application/json', ...(withSchema ? { responseJsonSchema: schema } : {}) },
+  });
+  const path = `models/${state.ai.geminiModel}:generateContent`;
+  let data;
+  try { data = await geminiFetch(path, body(true)); }
+  catch (e) {
+    // モデルがスキーマ指定に未対応なら、プロンプトでの指定に切り替えて再試行
+    if (e.status !== 400) throw e;
+    data = await geminiFetch(path, body(false));
+  }
+  if (data.promptFeedback?.blockReason) throw new Error('この内容は解析できませんでした');
+  const cand = data.candidates?.[0];
+  if (!cand) throw new Error('AIから応答がありませんでした');
+  if (cand.finishReason === 'MAX_TOKENS') throw new Error('応答が長すぎて途中で切れました');
+  if (cand.finishReason && cand.finishReason !== 'STOP') throw new Error('この内容は解析できませんでした');
+  const out = (cand.content?.parts ?? []).filter((p) => p.text && !p.thought).map((p) => p.text).join('');
+  return JSON.parse(out.replace(/^```(?:json)?\s*|\s*```$/g, ''));
+}
+// キーで使えるGeminiモデルを取得
+async function loadGeminiModels() {
+  const data = await geminiFetch('models?pageSize=1000');
+  return (data.models ?? [])
+    .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
+    .map((m) => ({ id: m.name.replace(/^models\//, ''), label: m.displayName || m.name }))
+    .filter((m) => /^gemini/.test(m.id) && !/(tts|image|embedding|live|audio|robotics|computer|native)/i.test(m.id))
+    .sort((a, b) => {
+      const pa = GEMINI_PREFERRED.indexOf(a.id), pb = GEMINI_PREFERRED.indexOf(b.id);
+      return (pa < 0 ? 99 : pa) - (pb < 0 ? 99 : pb) || a.id.localeCompare(b.id);
+    });
+}
+function fillGeminiModels(models) {
+  const list = models.length ? models : GEMINI_PREFERRED.map((id) => ({ id, label: id }));
+  const sel = $('#gm-model');
+  sel.innerHTML = list.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}${m.label !== m.id ? ` (${esc(m.id)})` : ''}</option>`).join('');
+  if (list.some((m) => m.id === state.ai.geminiModel)) sel.value = state.ai.geminiModel;
+}
+
 function apiErrorText(e) {
+  if (e?.noKey) return e.message;
   const s = e?.status;
-  return s === 401 ? 'APIキーが正しくありません' : s === 429 ? '混み合っています。少し待って再度お試しください'
-    : s === 404 ? '選択したモデルが利用できません（設定でモデルを変更してください）' : `エラー: ${e.message || e}`;
+  return s === 401 ? 'APIキーが正しくありません'
+    : s === 403 ? 'このキーでは利用できません（キーの権限・制限を確認してください）'
+    : s === 429 ? '利用上限に達したか混み合っています。少し待って再度お試しください'
+    : s === 404 ? '選択したモデルが利用できません（設定でモデルを変更してください）'
+    : `エラー: ${e.message || e}`;
 }
 
 // ===== グラフ (SVG) =====
@@ -499,13 +585,13 @@ async function askAdvice() {
   btn.disabled = true; st.textContent = 'アドバイスを作成中…';
   try {
     const data = recentSummary(addDays(today(), -13), today());
-    const out = await claudeJSON({
+    const out = await aiJSON({
       schema: ADVICE_SCHEMA, system: COACH_SYSTEM,
-      content: `以下は直近2週間の記録です（今日は${today()}）。3〜4個のアドバイスをください。${q ? `\n特に次の相談に答えてください: ${q}` : ''}\n\n${JSON.stringify(data)}`,
+      text: `以下は直近2週間の記録です（今日は${today()}）。3〜4個のアドバイスをください。${q ? `\n特に次の相談に答えてください: ${q}` : ''}\n\n${JSON.stringify(data)}`,
     });
     state.advice = { ...out, date: today(), question: q };
     save(); renderAdvice(); st.textContent = '';
-  } catch (e) { console.error(e); st.textContent = e.noKey ? e.message : apiErrorText(e); }
+  } catch (e) { console.error(e); st.textContent = apiErrorText(e); }
   finally { btn.disabled = false; }
 }
 
@@ -610,14 +696,14 @@ async function askReport() {
   btn.disabled = true; st.textContent = '振り返りを作成中…';
   try {
     const s = weekStats(ws);
-    const out = await claudeJSON({
+    const out = await aiJSON({
       schema: REPORT_SCHEMA, system: COACH_SYSTEM,
-      content: `${md(ws)}〜${md(addDays(ws, 6))} の1週間を振り返ってください。前週の平均体重は ${s.prevAvgW?.toFixed(1) ?? '不明'}kg です。\n\n${JSON.stringify(recentSummary(ws, addDays(ws, 6)))}`,
+      text: `${md(ws)}〜${md(addDays(ws, 6))} の1週間を振り返ってください。前週の平均体重は ${s.prevAvgW?.toFixed(1) ?? '不明'}kg です。\n\n${JSON.stringify(recentSummary(ws, addDays(ws, 6)))}`,
     });
     state.reports[ws] = { ...out, createdAt: today() };
     save(); st.textContent = '';
     if (weekStart === ws) renderReport();
-  } catch (e) { console.error(e); st.textContent = e.noKey ? e.message : apiErrorText(e); }
+  } catch (e) { console.error(e); st.textContent = apiErrorText(e); }
   finally { btn.disabled = false; }
 }
 
@@ -740,18 +826,16 @@ const FOOD_SCHEMA = {
 };
 
 async function analyzePhoto() {
-  if (!state.ai.apiKey) { toast('先に「目標・設定」でAPIキーを設定してください'); return; }
+  if (!aiReady()) { toast(NO_KEY_MSG); return; }
   const btn = $('#analyze-btn'), st = $('#analyze-status');
   btn.disabled = true; st.textContent = '解析中…（10〜30秒ほどかかります）';
   try {
     const note = $('#photo-note').value.trim();
-    const out = await claudeJSON({
+    const out = await aiJSON({
       schema: FOOD_SCHEMA,
       system: 'あなたは管理栄養士です。食事写真から料理ごとの量とカロリー・PFCを、日本の一般的な食品成分表を基準に現実的に推定してください。器の大きさや付け合わせ、調味料・油も考慮します。',
-      content: [
-        { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: photoData.base64 } },
-        { type: 'text', text: `この食事のカロリーを推定してください。${note ? `\n補足: ${note}` : ''}` },
-      ],
+      image: photoData.base64,
+      text: `この食事のカロリーを推定してください。${note ? `\n補足: ${note}` : ''}`,
     });
     if (!out.is_food || !out.items.length) { st.textContent = '食べ物が写っていないようです。別の写真でお試しください。'; return; }
     analyzed = out.items.map((i) => ({ ...i }));
@@ -788,8 +872,12 @@ function renderSettings() {
   $('#p-activity').value = String(p.activity);
   const b = bmr(), t = tdee(), tk = targetKcal();
   $('#profile-calc').textContent = b ? `基礎代謝 約${Math.round(b)}kcal ・ 消費 約${Math.round(t)}kcal ・ 推奨摂取 ${tk}kcal/日` : '身長・年齢と体重を入れると推奨摂取カロリーを計算します';
+  $('#ai-provider').value = state.ai.provider;
   $('#ai-key').value = state.ai.apiKey;
   $('#ai-model').value = state.ai.model;
+  $('#gm-key').value = state.ai.geminiKey;
+  if (!$('#gm-model').options.length) fillGeminiModels([]);
+  showProvider();
 }
 function updatePace() {
   const cur = latestWeight()?.kg ?? Number($('#g-start').value);
@@ -938,10 +1026,50 @@ $('#profile-form').addEventListener('submit', (e) => {
   state.profile = { heightCm: Number($('#p-height').value) || null, age: Number($('#p-age').value) || null, sex: $('#p-sex').value, activity: Number($('#p-activity').value) };
   save(); toast('プロフィールを保存しました'); renderSettings();
 });
-$('#ai-form').addEventListener('submit', (e) => {
+function showProvider() {
+  const g = $('#ai-provider').value === 'gemini';
+  $('#ai-gemini').hidden = !g;
+  $('#ai-claude').hidden = g;
+}
+$('#ai-provider').addEventListener('change', showProvider);
+async function refreshGeminiModels() {
+  const st = $('#ai-status');
+  const key = $('#gm-key').value.trim();
+  if (!key) { st.textContent = 'Gemini APIキーを入力してください'; return false; }
+  const prevKey = state.ai.geminiKey;
+  state.ai.geminiKey = key;
+  st.textContent = 'キーを確認中…';
+  try {
+    const models = await loadGeminiModels();
+    fillGeminiModels(models);
+    st.textContent = `キーを確認できました（使えるモデル ${models.length}件）`;
+    return true;
+  } catch (e) {
+    console.error(e);
+    state.ai.geminiKey = prevKey;
+    st.textContent = apiErrorText(e);
+    return false;
+  }
+}
+$('#gm-refresh').addEventListener('click', refreshGeminiModels);
+$('#ai-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  state.ai = { apiKey: $('#ai-key').value.trim(), model: $('#ai-model').value };
+  const st = $('#ai-status');
+  const provider = $('#ai-provider').value;
+  const gKey = $('#gm-key').value.trim(), cKey = $('#ai-key').value.trim();
+  if (provider === 'claude' && cKey.startsWith('AIza')) { st.textContent = 'これはGoogle（Gemini）のキーです。「使うAI」をGoogle Geminiにしてください'; return; }
+  if (provider === 'gemini' && gKey.startsWith('sk-ant')) { st.textContent = 'これはAnthropic（Claude）のキーです。「使うAI」をAnthropic Claudeにしてください'; return; }
+  const keyChanged = gKey !== state.ai.geminiKey;
+  state.ai = { provider, apiKey: cKey, model: $('#ai-model').value, geminiKey: gKey, geminiModel: $('#gm-model').value || state.ai.geminiModel };
   save(); toast('AI設定を保存しました');
+  st.textContent = '';
+  // Geminiキーを入れたら、確認を兼ねて使えるモデル一覧を取得
+  if (provider === 'gemini' && gKey && (keyChanged || $('#gm-model').options.length <= GEMINI_PREFERRED.length)) {
+    // 一覧に前のモデルが無ければ先頭（おすすめ順）が選ばれる
+    await refreshGeminiModels();
+    state.ai.geminiModel = $('#gm-model').value;
+    save();
+  }
 });
 $('#export-btn').addEventListener('click', () => {
   const { ai, ...data } = state; // APIキーは書き出さない
