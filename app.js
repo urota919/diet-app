@@ -1,0 +1,1014 @@
+// ===== データ保存 =====
+const KEY = 'diet-app-v1';
+const defaultState = () => ({
+  weights: [],   // {date:'YYYY-MM-DD', kg, fat}
+  meals: [],     // {id, date, type, name, kcal, p, f, c, photo}
+  exercises: [], // {id, date, name, minutes, kcal}
+  favorites: [], // {id, name, kcal, p, f, c}
+  reports: {},   // { 'YYYY-MM-DD(週の月曜)': {summary, good, improve, next_week, createdAt} }
+  advice: null,  // 最新のAIアドバイス {headline, advice[], date, question}
+  habits: {},    // { 'YYYY-MM-DD': {water: ml, sleep: 時間, steps} }
+  body: [],      // {id, date, waist, hip, thigh, arm, photoId}  写真本体は IndexedDB
+  badgesSeen: [],
+  goal: null,    // {startKg, startDate, targetKg, targetDate}
+  profile: { heightCm: null, age: null, sex: 'male', activity: 1.375 },
+  ai: { apiKey: '', model: 'claude-opus-5-5' },
+});
+let state = load();
+function load() {
+  try { return { ...defaultState(), ...JSON.parse(localStorage.getItem(KEY)) }; }
+  catch { return defaultState(); }
+}
+function save() {
+  try { localStorage.setItem(KEY, JSON.stringify(state)); }
+  catch { toast('保存容量が不足しています。古い写真付き記録を削除してください'); }
+}
+
+// ===== ユーティリティ =====
+const $ = (s) => document.querySelector(s);
+const pad = (n) => String(n).padStart(2, '0');
+const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const today = () => ymd(new Date());
+const parseD = (s) => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); };
+const addDays = (s, n) => { const d = parseD(s); d.setDate(d.getDate() + n); return ymd(d); };
+const daysBetween = (a, b) => Math.round((parseD(b) - parseD(a)) / 86400000);
+const md = (s) => { const d = parseD(s); return `${d.getMonth() + 1}/${d.getDate()}`; };
+const fmt = (n, k = 1) => (n == null || isNaN(n) ? '--' : Number(n).toFixed(k));
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+let toastTimer;
+function toast(msg) {
+  const t = $('#toast'); t.textContent = msg; t.classList.add('show');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), 2200);
+}
+const sortedWeights = () => [...state.weights].sort((a, b) => a.date.localeCompare(b.date));
+const latestWeight = () => sortedWeights().at(-1);
+
+// ===== 計算 =====
+function bmr() {
+  const p = state.profile, w = latestWeight()?.kg;
+  if (!p.heightCm || !p.age || !w) return null;
+  return 10 * w + 6.25 * p.heightCm - 5 * p.age + (p.sex === 'male' ? 5 : -161); // Mifflin-St Jeor
+}
+function tdee() { const b = bmr(); return b ? b * Number(state.profile.activity) : null; }
+function targetKcal() {
+  const t = tdee(); if (!t) return null;
+  const g = state.goal, w = latestWeight()?.kg;
+  let deficit = 500;
+  if (g && w) {
+    const days = Math.max(daysBetween(today(), g.targetDate), 1);
+    deficit = Math.max(0, ((w - g.targetKg) * 7200) / days); // 脂肪1kg ≒ 7200kcal
+  }
+  const minKcal = Math.max(bmr(), state.profile.sex === 'male' ? 1500 : 1200);
+  return Math.round(Math.max(t - Math.min(deficit, 1000), minKcal));
+}
+function goalProgress() {
+  const g = state.goal, w = latestWeight()?.kg;
+  if (!g || !w) return null;
+  const total = g.startKg - g.targetKg;
+  if (total === 0) return 100;
+  return Math.max(0, Math.min(100, ((g.startKg - w) / total) * 100));
+}
+// 直近30日の線形回帰で達成日を予測
+function predictDate() {
+  const g = state.goal; if (!g) return null;
+  const from = addDays(today(), -30);
+  const pts = sortedWeights().filter((w) => w.date >= from);
+  if (pts.length < 5) return { text: 'データ不足' };
+  const xs = pts.map((p) => daysBetween(from, p.date)), ys = pts.map((p) => p.kg);
+  const n = xs.length, mx = xs.reduce((a, b) => a + b) / n, my = ys.reduce((a, b) => a + b) / n;
+  let num = 0, den = 0;
+  xs.forEach((x, i) => { num += (x - mx) * (ys[i] - my); den += (x - mx) ** 2; });
+  const slope = den ? num / den : 0; // kg/日
+  const cur = latestWeight().kg, need = g.targetKg - cur;
+  if (Math.abs(need) < 0.05) return { text: '達成！🎉' };
+  if (slope === 0 || Math.sign(slope) !== Math.sign(need)) return { text: '横ばい/逆方向', slope };
+  const days = Math.ceil(need / slope);
+  return { text: md(addDays(today(), days)) + ' 頃', slope, onTrack: addDays(today(), days) <= g.targetDate };
+}
+function streak() {
+  const set = new Set([...state.weights, ...state.meals, ...state.exercises].map((x) => x.date));
+  let d = today(), n = 0;
+  if (!set.has(d)) d = addDays(d, -1);
+  while (set.has(d)) { n++; d = addDays(d, -1); }
+  return n;
+}
+const mealsOn = (date) => state.meals.filter((m) => m.date === date);
+const exOn = (date) => state.exercises.filter((x) => x.date === date);
+const sum = (arr, k) => arr.reduce((a, m) => a + (Number(m[k]) || 0), 0);
+
+// 運動の種類と強度 (METs: 国立健康・栄養研究所「改訂版 身体活動のメッツ表」の代表値)
+const EXERCISES = [
+  { name: 'ウォーキング', icon: '🚶', mets: 3.5 },
+  { name: '早歩き', icon: '🚶', mets: 4.3 },
+  { name: 'ジョギング', icon: '🏃', mets: 7.0 },
+  { name: 'ランニング', icon: '🏃', mets: 9.0 },
+  { name: 'サイクリング', icon: '🚴', mets: 6.8 },
+  { name: '筋トレ', icon: '🏋️', mets: 5.0 },
+  { name: '水泳', icon: '🏊', mets: 7.0 },
+  { name: 'ヨガ・ストレッチ', icon: '🧘', mets: 2.5 },
+  { name: 'HIIT', icon: '🔥', mets: 8.0 },
+  { name: '階段昇降', icon: '🪜', mets: 4.0 },
+  { name: '家事', icon: '🧹', mets: 3.0 },
+  { name: 'その他', icon: '💪', mets: 4.0 },
+];
+const exInfo = (name) => EXERCISES.find((e) => e.name === name) ?? EXERCISES.at(-1);
+function exKcal(name, minutes) {
+  const kg = latestWeight()?.kg ?? 60;
+  return Math.round(exInfo(name).mets * kg * (minutes / 60) * 1.05);
+}
+
+// ===== 習慣（水分・睡眠・歩数） =====
+const HABIT_GOAL = { water: 2000, sleep: 7, steps: 8000 };
+const habit = (date) => state.habits[date] ?? {};
+function setHabit(date, k, v) {
+  state.habits[date] = { ...habit(date), [k]: v };
+  save();
+}
+
+// ===== 写真保存 (IndexedDB: localStorageより大容量) =====
+const photoDB = new Promise((resolve, reject) => {
+  const req = indexedDB.open('diet-app-photos', 1);
+  req.onupgradeneeded = () => req.result.createObjectStore('photos');
+  req.onsuccess = () => resolve(req.result);
+  req.onerror = () => reject(req.error);
+});
+async function idb(mode, fn) {
+  const db = await photoDB;
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('photos', mode);
+    const r = fn(tx.objectStore('photos'));
+    tx.oncomplete = () => resolve(r?.result);
+    tx.onerror = () => reject(tx.error);
+  });
+}
+const photoPut = (id, data) => idb('readwrite', (s) => s.put(data, id));
+const photoGet = (id) => idb('readonly', (s) => s.get(id));
+const photoDel = (id) => idb('readwrite', (s) => s.delete(id));
+
+// ===== Claude API 共通 =====
+async function claudeJSON({ system, content, schema }) {
+  if (!state.ai.apiKey) throw Object.assign(new Error('先に「目標・設定」でAPIキーを設定してください'), { noKey: true });
+  const { default: Anthropic } = await import('https://esm.sh/@anthropic-ai/sdk');
+  // 個人用アプリのためブラウザから直接呼び出す（キーはこの端末にのみ保存）
+  const client = new Anthropic({ apiKey: state.ai.apiKey, dangerouslyAllowBrowser: true });
+  const res = await client.beta.messages.create({
+    model: state.ai.model,
+    max_tokens: 16000,
+    betas: ['server-side-fallback-2026-07-01'],
+    fallbacks: 'default',
+    output_config: { format: { type: 'json_schema', schema } },
+    system,
+    messages: [{ role: 'user', content }],
+  });
+  if (res.stop_reason === 'refusal') throw new Error('この内容は解析できませんでした');
+  if (res.stop_reason === 'max_tokens') throw new Error('応答が長すぎて途中で切れました');
+  return JSON.parse(res.content.find((b) => b.type === 'text').text);
+}
+function apiErrorText(e) {
+  const s = e?.status;
+  return s === 401 ? 'APIキーが正しくありません' : s === 429 ? '混み合っています。少し待って再度お試しください'
+    : s === 404 ? '選択したモデルが利用できません（設定でモデルを変更してください）' : `エラー: ${e.message || e}`;
+}
+
+// ===== グラフ (SVG) =====
+function drawChart(el, days, { dots = true } = {}) {
+  let data = sortedWeights();
+  if (days) { const from = addDays(today(), -days + 1); data = data.filter((w) => w.date >= from); }
+  const W = el.clientWidth || 320, H = el.clientHeight || 160;
+  const m = { l: 34, r: 8, t: 10, b: 20 };
+  if (!data.length) {
+    el.innerHTML = `<svg viewBox="0 0 ${W} ${H}"><text class="empty" x="${W / 2}" y="${H / 2}" text-anchor="middle">まだ記録がありません</text></svg>`;
+    return;
+  }
+  const start = days ? addDays(today(), -days + 1) : data[0].date;
+  const end = days ? today() : data.at(-1).date;
+  const span = Math.max(daysBetween(start, end), 1);
+  const goal = state.goal?.targetKg;
+  const vals = data.map((d) => d.kg).concat(goal != null ? [goal] : []);
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  const padY = Math.max((hi - lo) * 0.15, 0.5); lo -= padY; hi += padY;
+  const x = (date) => m.l + (daysBetween(start, date) / span) * (W - m.l - m.r);
+  const y = (kg) => m.t + (1 - (kg - lo) / (hi - lo)) * (H - m.t - m.b);
+
+  // 7日移動平均
+  const avg = data.map((d) => {
+    const win = data.filter((e) => e.date <= d.date && e.date > addDays(d.date, -7));
+    return { date: d.date, kg: win.reduce((a, e) => a + e.kg, 0) / win.length };
+  });
+
+  const ticksY = 4, gridY = [];
+  for (let i = 0; i <= ticksY; i++) {
+    const v = lo + ((hi - lo) * i) / ticksY;
+    gridY.push(`<line x1="${m.l}" x2="${W - m.r}" y1="${y(v)}" y2="${y(v)}"/><text x="${m.l - 4}" y="${y(v) + 3}" text-anchor="end">${v.toFixed(1)}</text>`);
+  }
+  const ticksX = [];
+  const nX = Math.min(5, span + 1);
+  for (let i = 0; i < nX; i++) {
+    const d = addDays(start, Math.round((span * i) / Math.max(nX - 1, 1)));
+    ticksX.push(`<text x="${x(d)}" y="${H - 4}" text-anchor="middle">${md(d)}</text>`);
+  }
+  const path = (arr) => arr.map((d, i) => `${i ? 'L' : 'M'}${x(d.date).toFixed(1)},${y(d.kg).toFixed(1)}`).join('');
+  const line = path(data);
+  const area = `${line}L${x(data.at(-1).date)},${H - m.b}L${x(data[0].date)},${H - m.b}Z`;
+
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}">
+    <g class="grid axis">${gridY.join('')}</g>
+    <g class="axis">${ticksX.join('')}</g>
+    ${goal != null ? `<line class="goal-line" x1="${m.l}" x2="${W - m.r}" y1="${y(goal)}" y2="${y(goal)}"/>` : ''}
+    <path class="w-area" d="${area}"/>
+    <path class="w-line" d="${line}"/>
+    ${data.length > 2 ? `<path class="avg-line" d="${path(avg)}"/>` : ''}
+    ${dots ? data.map((d) => `<circle class="dot" r="3.5" cx="${x(d.date)}" cy="${y(d.kg)}"/>`).join('') : ''}
+    <rect x="${m.l}" y="0" width="${W - m.l - m.r}" height="${H}" fill="transparent" class="hit"/>
+  </svg><div class="tip" hidden></div>`;
+
+  const tip = el.querySelector('.tip');
+  const hit = el.querySelector('.hit');
+  const show = (ev) => {
+    const r = el.getBoundingClientRect();
+    const px = ((ev.touches?.[0] ?? ev).clientX - r.left) * (W / r.width);
+    let best = data[0];
+    data.forEach((d) => { if (Math.abs(x(d.date) - px) < Math.abs(x(best.date) - px)) best = d; });
+    tip.hidden = false;
+    tip.style.left = `${(x(best.date) / W) * 100}%`;
+    tip.style.top = `${(y(best.kg) / H) * 100}%`;
+    tip.textContent = `${md(best.date)}  ${best.kg.toFixed(1)}kg${best.fat ? ` / ${best.fat}%` : ''}`;
+  };
+  hit.addEventListener('mousemove', show);
+  hit.addEventListener('touchstart', show, { passive: true });
+  hit.addEventListener('touchmove', show, { passive: true });
+  hit.addEventListener('mouseleave', () => (tip.hidden = true));
+}
+
+// ===== 画面: ホーム =====
+function renderHome() {
+  const lw = latestWeight();
+  $('#home-weight').textContent = lw ? fmt(lw.kg) : '--';
+  const ws = sortedWeights();
+  if (lw) {
+    const ref = [...ws].reverse().find((w) => w.date <= addDays(lw.date, -7));
+    if (ref) {
+      const d = lw.kg - ref.kg;
+      $('#home-diff').innerHTML = `1週間前比 <b class="${d > 0 ? 'up' : 'down'}">${d > 0 ? '+' : ''}${d.toFixed(1)}kg</b>`;
+    } else $('#home-diff').textContent = `${md(lw.date)} 記録`;
+  } else $('#home-diff').textContent = '体重を記録しましょう';
+
+  const prog = goalProgress();
+  $('#home-progress').textContent = prog == null ? '--' : Math.round(prog);
+  $('#home-ring').style.strokeDashoffset = 263.9 * (1 - (prog ?? 0) / 100);
+  const g = state.goal;
+  if (g && lw) {
+    const remain = lw.kg - g.targetKg, left = daysBetween(today(), g.targetDate);
+    $('#home-goal-text').textContent = `目標 ${fmt(g.targetKg)}kg まであと ${fmt(Math.abs(remain))}kg ・ 残り ${left}日`;
+  } else $('#home-goal-text').textContent = '「目標・設定」タブで目標を設定できます';
+
+  // 運動した分だけ今日の摂取目安を増やす
+  const kcal = sum(mealsOn(today()), 'kcal'), burned = sum(exOn(today()), 'kcal');
+  const tk = targetKcal() != null ? targetKcal() + burned : null;
+  $('#home-kcal').textContent = Math.round(kcal);
+  $('#home-kcal-target').textContent = tk ?? '--';
+  $('#home-burn').textContent = burned ? `運動 +${Math.round(burned)}kcal 込み` : '';
+  const bar = $('#home-kcal-bar');
+  bar.style.width = tk ? `${Math.min(100, (kcal / tk) * 100)}%` : '0';
+  bar.classList.toggle('over', !!tk && kcal > tk);
+  renderHabits();
+  renderAdvice();
+
+  const h = state.profile.heightCm;
+  if (h && lw) {
+    const bmi = lw.kg / (h / 100) ** 2;
+    $('#home-bmi').textContent = bmi.toFixed(1);
+    $('#home-bmi-label').textContent = bmi < 18.5 ? '低体重' : bmi < 25 ? '普通体重' : bmi < 30 ? '肥満(1度)' : '肥満(2度以上)';
+  } else { $('#home-bmi').textContent = '--'; $('#home-bmi-label').textContent = '身長を設定'; }
+
+  $('#home-streak').textContent = streak();
+  const p = predictDate();
+  const pe = $('#home-predict');
+  pe.textContent = p ? p.text : '目標未設定';
+  pe.className = 'mid small-mid' + (p?.onTrack === false ? ' up' : p?.onTrack ? ' down' : '');
+  drawChart($('#home-chart'), 14, { dots: true });
+}
+
+function renderHabits() {
+  const h = habit(today());
+  const water = h.water ?? 0, steps = h.steps ?? null;
+  $('#h-water').textContent = water;
+  $('#h-water-goal').textContent = HABIT_GOAL.water;
+  $('#h-water-bar').style.width = `${Math.min(100, (water / HABIT_GOAL.water) * 100)}%`;
+  if (document.activeElement !== $('#h-sleep')) $('#h-sleep').value = h.sleep ?? '';
+  if (document.activeElement !== $('#h-steps')) $('#h-steps').value = steps ?? '';
+  $('#h-sleep-note').textContent = h.sleep == null ? '目安 7〜9時間' : h.sleep < 6 ? '睡眠不足は食欲が増える原因に' : h.sleep >= 7 ? 'しっかり眠れています' : 'あと少し眠れると理想的';
+  $('#h-steps-bar').style.width = `${Math.min(100, ((steps ?? 0) / HABIT_GOAL.steps) * 100)}%`;
+  const kg = latestWeight()?.kg ?? 60;
+  $('#h-steps-note').textContent = steps ? `約${Math.round(steps * 0.0005 * kg)}kcal消費 ・ 目標 ${HABIT_GOAL.steps}歩` : `目標 ${HABIT_GOAL.steps}歩`;
+}
+
+// ===== 体型（写真・サイズ） =====
+let bodyPhoto = null;
+const BODY_FIELDS = [['waist', 'ウエスト'], ['hip', 'ヒップ'], ['thigh', '太もも'], ['arm', '二の腕']];
+const sortedBody = () => [...state.body].sort((a, b) => a.date.localeCompare(b.date));
+function renderBody() {
+  const list = sortedBody();
+  $('#compare-card').hidden = !list.length;
+  if (!list.length) return;
+  const opts = list.map((b) => `<option value="${b.id}">${md(b.date)}${b.photoId ? ' 📷' : ''}${b.waist ? ` W${b.waist}` : ''}</option>`).join('');
+  const a = $('#cmp-a').value, b = $('#cmp-b').value;
+  $('#cmp-a').innerHTML = opts; $('#cmp-b').innerHTML = opts;
+  $('#cmp-a').value = list.some((x) => x.id === a) ? a : list[0].id;
+  $('#cmp-b').value = list.some((x) => x.id === b) ? b : list.at(-1).id;
+  renderCompare();
+}
+async function renderCompare() {
+  const A = state.body.find((x) => x.id === $('#cmp-a').value), B = state.body.find((x) => x.id === $('#cmp-b').value);
+  if (!A || !B) return;
+  const wOn = (d) => state.weights.find((w) => w.date === d)?.kg;
+  const [pa, pb] = await Promise.all([A, B].map((x) => (x.photoId ? photoGet(x.photoId) : null)));
+  const fig = (x, p) => `<figure>${p ? `<img src="${p}" alt="">` : '<div class="noimg">写真なし</div>'}
+    <figcaption>${md(x.date)}${wOn(x.date) ? ` ・ ${wOn(x.date).toFixed(1)}kg` : ''}</figcaption>
+    <button class="del" data-del-body="${x.id}" aria-label="この記録を削除">削除</button></figure>`;
+  const rows = [['体重', wOn(A.date), wOn(B.date), 'kg'], ...BODY_FIELDS.map(([k, l]) => [l, A[k], B[k], 'cm'])]
+    .filter((r) => r[1] != null || r[2] != null)
+    .map(([l, va, vb, u]) => {
+      const d = va != null && vb != null ? vb - va : null;
+      return `<tr><td>${l}</td><td>${va != null ? va.toFixed(1) : '--'}</td><td>${vb != null ? vb.toFixed(1) : '--'}</td>
+        <td>${d != null ? `<span class="${d > 0 ? 'up' : 'down'}">${d > 0 ? '+' : ''}${d.toFixed(1)}${u}</span>` : ''}</td></tr>`;
+    }).join('');
+  $('#compare').innerHTML = fig(A, pa) + fig(B, pb) + (rows ? `<table>${rows}</table>` : '');
+}
+
+// ===== バッジ =====
+function longestStreak() {
+  const dates = [...new Set([...state.weights, ...state.meals, ...state.exercises].map((x) => x.date))].sort();
+  let best = 0, cur = 0, prev = null;
+  dates.forEach((d) => { cur = prev && daysBetween(prev, d) === 1 ? cur + 1 : 1; best = Math.max(best, cur); prev = d; });
+  return best;
+}
+function badgeList() {
+  const ws = sortedWeights();
+  const startKg = state.goal?.startKg ?? ws[0]?.kg;
+  const lost = ws.length && startKg ? startKg - Math.min(...ws.map((w) => w.kg)) : 0;
+  const prog = goalProgress() ?? 0, ls = longestStreak();
+  const hs = Object.values(state.habits);
+  return [
+    { id: 'first', em: '🌱', name: 'はじめの一歩', desc: '初めて体重を記録', ok: ws.length >= 1 },
+    { id: 'goalset', em: '🎯', name: '目標設定', desc: '目標を設定した', ok: !!state.goal },
+    { id: 'st3', em: '🔥', name: '3日連続', desc: '3日連続で記録', ok: ls >= 3 },
+    { id: 'st7', em: '📅', name: '1週間継続', desc: '7日連続で記録', ok: ls >= 7 },
+    { id: 'st30', em: '🏆', name: '1ヶ月継続', desc: '30日連続で記録', ok: ls >= 30 },
+    { id: 'l1', em: '⬇️', name: '-1kg', desc: '開始から1kg減', ok: lost >= 1 },
+    { id: 'l3', em: '💪', name: '-3kg', desc: '開始から3kg減', ok: lost >= 3 },
+    { id: 'l5', em: '🚀', name: '-5kg', desc: '開始から5kg減', ok: lost >= 5 },
+    { id: 'g50', em: '🌓', name: '折り返し', desc: '目標の50%達成', ok: prog >= 50 },
+    { id: 'g100', em: '👑', name: '目標達成', desc: '目標体重に到達', ok: prog >= 100 },
+    { id: 'photo', em: '📸', name: 'AI解析デビュー', desc: '写真でカロリー計算', ok: state.meals.some((m) => m.photo) },
+    { id: 'm50', em: '🍱', name: '食事記録50', desc: '食事を50件記録', ok: state.meals.length >= 50 },
+    { id: 'ex10', em: '👟', name: '運動10回', desc: '運動を10回記録', ok: state.exercises.length >= 10 },
+    { id: 'water', em: '💧', name: '水分マスター', desc: '水分目標を7日達成', ok: hs.filter((h) => (h.water ?? 0) >= HABIT_GOAL.water).length >= 7 },
+    { id: 'walk', em: '🗺️', name: '1万歩', desc: '1日1万歩を達成', ok: hs.some((h) => (h.steps ?? 0) >= 10000) },
+    { id: 'body', em: '🪞', name: '体型チェック', desc: '体型を記録', ok: state.body.length >= 1 },
+  ];
+}
+function renderBadges() {
+  const list = badgeList();
+  $('#badge-count').textContent = `${list.filter((b) => b.ok).length} / ${list.length}`;
+  $('#badges').innerHTML = list.map((b) => `<div class="badge ${b.ok ? '' : 'locked'}" title="${b.desc}">
+    <div class="em">${b.em}</div>${b.name}</div>`).join('');
+}
+function checkNewBadges() {
+  const fresh = badgeList().filter((b) => b.ok && !state.badgesSeen.includes(b.id));
+  if (!fresh.length) return;
+  state.badgesSeen.push(...fresh.map((b) => b.id)); save();
+  toast(`🏅 バッジ獲得: ${fresh.map((b) => b.name).join('・')}`);
+}
+
+// ===== アドバイス（ルールベース: 無料・即時） =====
+function buildTips() {
+  const tips = [];
+  const lw = latestWeight(), ws = sortedWeights(), g = state.goal;
+  const hour = new Date().getHours();
+  if (!state.weights.some((w) => w.date === today()))
+    tips.push({ pr: 5, ic: '⚖️', t: '今日の体重を記録しましょう', d: '朝起きてトイレの後、同じ条件で測ると変動が少なく傾向がつかみやすくなります。' });
+  if (!g) tips.push({ pr: 9, ic: '🎯', t: '目標を設定しましょう', d: '目標体重と期限を決めると、1日の摂取カロリー目安と達成予測が表示されます。' });
+  if (!state.profile.heightCm || !state.profile.age)
+    tips.push({ pr: 8, ic: '👤', t: 'プロフィールを入力しましょう', d: '身長・年齢・活動量から、あなたに合った摂取カロリーを計算します。' });
+
+  // 前日比の急増はむくみの可能性
+  if (ws.length >= 2) {
+    const [a, b] = ws.slice(-2);
+    if (daysBetween(a.date, b.date) <= 2 && b.kg - a.kg >= 1)
+      tips.push({ pr: 7, ic: '💧', t: '急な増加は水分の可能性が高いです', d: `前回より+${(b.kg - a.kg).toFixed(1)}kg。塩分や炭水化物の多い食事の翌日は水分で増えやすいので、7日平均で判断しましょう。` });
+  }
+  // 減量ペース・停滞
+  const p = predictDate();
+  if (lw && p?.slope != null) {
+    const perWeek = -p.slope * 7;
+    if (perWeek > lw.kg * 0.01)
+      tips.push({ pr: 8, ic: '🐢', t: '減量ペースが速すぎるかも', d: `週${perWeek.toFixed(1)}kgペース。体重の1%/週を超えると筋肉が落ちやすく、リバウンドの原因になります。` });
+  }
+  const recent = ws.filter((w) => w.date >= addDays(today(), -14));
+  if (g && recent.length >= 8 && lw.kg > g.targetKg) {
+    const half = Math.floor(recent.length / 2);
+    const avgA = recent.slice(0, half).reduce((s, w) => s + w.kg, 0) / half;
+    const avgB = recent.slice(half).reduce((s, w) => s + w.kg, 0) / (recent.length - half);
+    if (Math.abs(avgB - avgA) < 0.2)
+      tips.push({ pr: 6, ic: '⛰️', t: '停滞期かもしれません', d: '2週間ほど横ばいです。停滞は体の自然な反応なので、摂取量を見直しつつ運動の種類を変えるのが効果的です。' });
+  }
+  // 摂取カロリー
+  const tk = targetKcal();
+  if (tk) {
+    const burned = sum(exOn(today()), 'kcal'), eaten = sum(mealsOn(today()), 'kcal'), limit = tk + burned;
+    if (eaten > limit)
+      tips.push({ pr: 7, ic: '🍽️', t: `今日は目安を${Math.round(eaten - limit)}kcalオーバー`, d: '1日で取り戻そうとせず、明日以降の数日で少しずつ調整すれば大丈夫です。' });
+    else if (hour >= 20 && mealsOn(today()).length && eaten < limit * 0.6)
+      tips.push({ pr: 6, ic: '⚠️', t: '今日は食べなさすぎかも', d: '極端な制限は代謝の低下や筋肉の減少につながります。タンパク質中心で補いましょう。' });
+    else if (hour < 20 && eaten && eaten < limit)
+      tips.push({ pr: 2, ic: '✅', t: `今日はあと${Math.round(limit - eaten)}kcal食べられます`, d: '残りはタンパク質と野菜を中心にするのがおすすめです。' });
+  }
+  // タンパク質（直近7日で栄養素つきの記録がある日の平均）
+  if (lw) {
+    const days = [...Array(7)].map((_, i) => addDays(today(), -i)).map((d) => mealsOn(d).filter((m) => m.p != null)).filter((a) => a.length);
+    if (days.length >= 3) {
+      const avgP = days.reduce((s, a) => s + sum(a, 'p'), 0) / days.length;
+      if (avgP < lw.kg * 1.0)
+        tips.push({ pr: 6, ic: '🥚', t: 'タンパク質が不足気味です', d: `1日平均${Math.round(avgP)}g。減量中は体重×1.2〜1.6g（約${Math.round(lw.kg * 1.2)}g〜）を目安にすると筋肉を守れます。` });
+    }
+  }
+  // 運動
+  const exDays = [0, 1, 2, 3].some((i) => exOn(addDays(today(), -i)).length);
+  if (!exDays && state.weights.length)
+    tips.push({ pr: 4, ic: '👟', t: 'しばらく運動の記録がありません', d: `20分のウォーキングでも約${exKcal('ウォーキング', 20)}kcal消費できます。まずは短時間から。` });
+  const sl = [0, 1, 2].map((i) => habit(addDays(today(), -i)).sleep).filter((x) => x != null);
+  if (sl.length >= 2 && sl.reduce((a, b) => a + b, 0) / sl.length < 6)
+    tips.push({ pr: 6, ic: '😴', t: '睡眠不足が続いています', d: '睡眠不足は食欲を増やすホルモンを増やします。いつもより30分早く寝ることを目標に。' });
+  if (hour >= 15 && (habit(today()).water ?? 0) < HABIT_GOAL.water * 0.4)
+    tips.push({ pr: 4, ic: '💧', t: '水分が少なめです', d: 'こまめな水分補給は空腹感の軽減やむくみ予防に。食事の前にコップ1杯の水を。' });
+  if (streak() >= 7)
+    tips.push({ pr: 3, ic: '🔥', t: `${streak()}日連続で記録中！`, d: '記録を続けること自体がダイエット成功の一番の近道です。この調子で！' });
+  return tips.sort((a, b) => b.pr - a.pr).slice(0, 3);
+}
+function renderAdvice() {
+  const tips = buildTips();
+  $('#tips').innerHTML = tips.length
+    ? tips.map((t) => `<li><span class="ic">${t.ic}</span><div><b>${t.t}</b><span class="d">${t.d}</span></div></li>`).join('')
+    : '<li><span class="ic">👍</span><div><b>順調です！</b><span class="d">今の調子で記録を続けましょう。</span></div></li>';
+  const a = state.advice;
+  $('#advice-ai').innerHTML = a ? `<h3>${esc(a.headline)}</h3><ul>${a.advice.map((x) => `<li><b>${esc(x.title)}</b>：${esc(x.detail)}</li>`).join('')}</ul>
+    <p class="sub">${md(a.date)} に作成${a.question ? `（相談: ${esc(a.question)}）` : ''}</p>` : '';
+}
+
+// 直近の記録をAIに渡すための要約
+function recentSummary(from, to) {
+  const days = [];
+  for (let d = from; d <= to; d = addDays(d, 1)) {
+    const ms = mealsOn(d), xs = exOn(d), w = state.weights.find((x) => x.date === d);
+    days.push({
+      date: d, weight_kg: w?.kg ?? null, body_fat: w?.fat ?? null,
+      meals: ms.map((m) => `${m.type}:${m.name}(${Math.round(m.kcal)}kcal)`),
+      intake_kcal: ms.length ? Math.round(sum(ms, 'kcal')) : null,
+      protein_g: ms.some((m) => m.p != null) ? Math.round(sum(ms, 'p')) : null,
+      exercise: xs.map((x) => `${x.name}${x.minutes}分(${Math.round(x.kcal)}kcal)`),
+      water_ml: habit(d).water ?? null, sleep_h: habit(d).sleep ?? null, steps: habit(d).steps ?? null,
+    });
+  }
+  const p = state.profile;
+  return {
+    profile: { height_cm: p.heightCm, age: p.age, sex: p.sex === 'male' ? '男性' : '女性', activity_factor: p.activity },
+    goal: state.goal, target_intake_kcal_per_day: targetKcal(), days,
+  };
+}
+const ADVICE_SCHEMA = {
+  type: 'object',
+  properties: {
+    headline: { type: 'string', description: '全体の一言まとめ（40字以内）' },
+    advice: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { title: { type: 'string' }, detail: { type: 'string', description: '具体的な行動（80字以内）' } },
+        required: ['title', 'detail'], additionalProperties: false,
+      },
+    },
+  },
+  required: ['headline', 'advice'], additionalProperties: false,
+};
+const COACH_SYSTEM = 'あなたは管理栄養士兼パーソナルトレーナーです。ユーザーの記録データに基づき、日本語で具体的・実行可能で前向きなアドバイスをします。データに無いことを断定せず、極端な食事制限や健康を害する方法は勧めません。医療的な判断が必要そうな場合は医師への相談を促します。';
+
+async function askAdvice() {
+  const btn = $('#advice-btn'), st = $('#advice-status');
+  const q = $('#advice-q').value.trim();
+  btn.disabled = true; st.textContent = 'アドバイスを作成中…';
+  try {
+    const data = recentSummary(addDays(today(), -13), today());
+    const out = await claudeJSON({
+      schema: ADVICE_SCHEMA, system: COACH_SYSTEM,
+      content: `以下は直近2週間の記録です（今日は${today()}）。3〜4個のアドバイスをください。${q ? `\n特に次の相談に答えてください: ${q}` : ''}\n\n${JSON.stringify(data)}`,
+    });
+    state.advice = { ...out, date: today(), question: q };
+    save(); renderAdvice(); st.textContent = '';
+  } catch (e) { console.error(e); st.textContent = e.noKey ? e.message : apiErrorText(e); }
+  finally { btn.disabled = false; }
+}
+
+// ===== 画面: 週間レポート =====
+function habitAvg(dates, k) {
+  const v = dates.map((d) => habit(d)[k]).filter((x) => x != null && x !== 0);
+  return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null;
+}
+const mondayOf = (s) => { const d = parseD(s); return addDays(s, -((d.getDay() + 6) % 7)); };
+let weekStart = mondayOf(today());
+function weekStats(ws) {
+  const we = addDays(ws, 6);
+  const dates = [...Array(7)].map((_, i) => addDays(ws, i));
+  const wts = sortedWeights().filter((w) => w.date >= ws && w.date <= we);
+  const prevW = sortedWeights().filter((w) => w.date >= addDays(ws, -7) && w.date < ws);
+  const avg = (a) => (a.length ? a.reduce((s, w) => s + w.kg, 0) / a.length : null);
+  const daily = dates.map((d) => ({ date: d, intake: mealsOn(d).length ? sum(mealsOn(d), 'kcal') : null, burned: sum(exOn(d), 'kcal') }));
+  const logged = daily.filter((d) => d.intake != null);
+  const tk = targetKcal();
+  const meals = state.meals.filter((m) => m.date >= ws && m.date <= we && m.p != null);
+  return {
+    dates, daily, tk,
+    avgW: avg(wts), prevAvgW: avg(prevW),
+    change: wts.length >= 2 ? wts.at(-1).kg - wts[0].kg : null,
+    avgIntake: logged.length ? sum(logged, 'intake') / logged.length : null,
+    burned: sum(daily, 'burned'),
+    exDays: daily.filter((d) => d.burned).length,
+    loggedDays: logged.length,
+    onTarget: tk ? logged.filter((d) => d.intake <= tk + d.burned).length : null,
+    pfc: { p: sum(meals, 'p') * 4, f: sum(meals, 'f') * 9, c: sum(meals, 'c') * 4 },
+    water: habitAvg(dates, 'water'), sleep: habitAvg(dates, 'sleep'), steps: habitAvg(dates, 'steps'),
+  };
+}
+function renderReport() {
+  const we = addDays(weekStart, 6);
+  $('#wk-label').textContent = `${md(weekStart)} 〜 ${md(we)}`;
+  $('#wk-next').disabled = weekStart >= mondayOf(today());
+  const s = weekStats(weekStart);
+  const diffAvg = s.avgW != null && s.prevAvgW != null ? s.avgW - s.prevAvgW : null;
+  const cell = (label, val, sub = '') => `<div><div class="label">${label}</div><div class="mid">${val}</div>${sub ? `<div class="sub">${sub}</div>` : ''}</div>`;
+  const signed = (n) => `<span class="${n > 0 ? 'up' : 'down'}">${n > 0 ? '+' : ''}${n.toFixed(1)}</span>`;
+  $('#wk-stats').innerHTML = [
+    cell('平均体重', s.avgW != null ? `${s.avgW.toFixed(1)}<small>kg</small>` : '--', diffAvg != null ? `前週比 ${signed(diffAvg)}kg` : ''),
+    cell('週内の増減', s.change != null ? `${signed(s.change)}<small>kg</small>` : '--'),
+    cell('平均摂取', s.avgIntake != null ? `${Math.round(s.avgIntake)}<small>kcal</small>` : '--', s.tk ? `目安 ${s.tk}` : ''),
+    cell('運動', `${Math.round(s.burned)}<small>kcal</small>`, `${s.exDays}日実施`),
+    cell('食事記録', `${s.loggedDays}<small>/7日</small>`),
+    cell('目安以内', s.onTarget != null ? `${s.onTarget}<small>/${s.loggedDays}日</small>` : '--'),
+    cell('平均水分', s.water != null ? `${Math.round(s.water)}<small>ml</small>` : '--'),
+    cell('平均睡眠', s.sleep != null ? `${s.sleep.toFixed(1)}<small>時間</small>` : '--'),
+    cell('平均歩数', s.steps != null ? `${Math.round(s.steps).toLocaleString()}<small>歩</small>` : '--'),
+  ].join('');
+  drawWeekChart($('#wk-chart'), s);
+  renderBadges();
+
+  const tot = s.pfc.p + s.pfc.f + s.pfc.c;
+  if (tot) {
+    const pc = (v) => Math.round((v / tot) * 100);
+    const P = pc(s.pfc.p), F = pc(s.pfc.f), C = 100 - P - F;
+    const judge = (v, lo, hi) => (v < lo ? '<span class="up">少なめ</span>' : v > hi ? '<span class="up">多め</span>' : '<span class="down">適正</span>');
+    $('#wk-pfc').innerHTML = `<div class="pfc-bar"><div class="pfc-p" style="width:${P}%">P ${P}%</div><div class="pfc-f" style="width:${F}%">F ${F}%</div><div class="pfc-c" style="width:${C}%">C ${C}%</div></div>
+      <div class="pfc" style="margin-top:8px"><span>タンパク質 ${judge(P, 13, 20)}</span><span>脂質 ${judge(F, 20, 30)}</span><span>炭水化物 ${judge(C, 50, 65)}</span></div>
+      <div class="sub">目安: P 13〜20% / F 20〜30% / C 50〜65%（厚労省 食事摂取基準）。写真解析の記録のみ集計。</div>`;
+  } else $('#wk-pfc').innerHTML = '<div class="sub">写真解析で記録するとPFCバランスが表示されます</div>';
+
+  const r = state.reports[weekStart];
+  $('#wk-ai').innerHTML = r ? `<div class="ai-block"><p>${esc(r.summary)}</p>
+    <h3>👍 よかった点</h3><ul>${r.good.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>
+    <h3>🔧 改善できる点</h3><ul>${r.improve.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>
+    <h3>🎯 来週のアクション</h3><ul>${r.next_week.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div>` : '';
+  $('#wk-ai-btn').textContent = r ? 'もう一度生成する' : 'AIに振り返りコメントをもらう';
+  $('#wk-ai-btn').disabled = !s.loggedDays && s.avgW == null;
+  $('#wk-ai-status').textContent = !s.loggedDays && s.avgW == null ? 'この週は記録がありません' : '';
+}
+function drawWeekChart(el, s) {
+  const W = el.clientWidth || 320, H = el.clientHeight || 160, m = { l: 34, r: 8, t: 10, b: 20 };
+  const maxV = Math.max(s.tk ?? 0, ...s.daily.map((d) => Math.max(d.intake ?? 0, d.burned)), 500) * 1.1;
+  const y = (v) => m.t + (1 - v / maxV) * (H - m.t - m.b);
+  const bw = (W - m.l - m.r) / 7, w = Math.min(14, bw / 3);
+  const grid = [0, 0.5, 1].map((f) => { const v = maxV * f; return `<line x1="${m.l}" x2="${W - m.r}" y1="${y(v)}" y2="${y(v)}"/><text x="${m.l - 4}" y="${y(v) + 3}" text-anchor="end">${Math.round(v)}</text>`; }).join('');
+  const bars = s.daily.map((d, i) => {
+    const cx = m.l + bw * i + bw / 2;
+    return `${d.intake != null ? `<rect class="bar-in" x="${cx - w - 1}" y="${y(d.intake)}" width="${w}" height="${y(0) - y(d.intake)}" rx="2"/>` : ''}
+      ${d.burned ? `<rect class="bar-ex" x="${cx + 1}" y="${y(d.burned)}" width="${w}" height="${y(0) - y(d.burned)}" rx="2"/>` : ''}
+      <text x="${cx}" y="${H - 4}" text-anchor="middle">${'月火水木金土日'[i]}</text>`;
+  }).join('');
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}"><g class="grid axis">${grid}</g><g class="axis">${bars}</g>
+    ${s.tk ? `<line class="goal-line" x1="${m.l}" x2="${W - m.r}" y1="${y(s.tk)}" y2="${y(s.tk)}"/>` : ''}</svg>`;
+}
+const REPORT_SCHEMA = {
+  type: 'object',
+  properties: {
+    summary: { type: 'string', description: '1週間の総評（100字以内）' },
+    good: { type: 'array', items: { type: 'string' }, description: 'よかった点 2〜3個' },
+    improve: { type: 'array', items: { type: 'string' }, description: '改善できる点 1〜3個' },
+    next_week: { type: 'array', items: { type: 'string' }, description: '来週の具体的なアクション 2〜3個' },
+  },
+  required: ['summary', 'good', 'improve', 'next_week'], additionalProperties: false,
+};
+async function askReport() {
+  const btn = $('#wk-ai-btn'), st = $('#wk-ai-status'), ws = weekStart;
+  btn.disabled = true; st.textContent = '振り返りを作成中…';
+  try {
+    const s = weekStats(ws);
+    const out = await claudeJSON({
+      schema: REPORT_SCHEMA, system: COACH_SYSTEM,
+      content: `${md(ws)}〜${md(addDays(ws, 6))} の1週間を振り返ってください。前週の平均体重は ${s.prevAvgW?.toFixed(1) ?? '不明'}kg です。\n\n${JSON.stringify(recentSummary(ws, addDays(ws, 6)))}`,
+    });
+    state.reports[ws] = { ...out, createdAt: today() };
+    save(); st.textContent = '';
+    if (weekStart === ws) renderReport();
+  } catch (e) { console.error(e); st.textContent = e.noKey ? e.message : apiErrorText(e); }
+  finally { btn.disabled = false; }
+}
+
+// ===== 画面: 体重 =====
+let range = 30;
+function renderWeight() {
+  drawChart($('#weight-chart'), range);
+  renderBody();
+  const ws = sortedWeights().reverse();
+  $('#weight-list').innerHTML = ws.length
+    ? ws.map((w, i) => {
+        const prev = ws[i + 1];
+        const d = prev ? w.kg - prev.kg : null;
+        return `<li><div class="grow"><div class="name">${md(w.date)} (${'日月火水木金土'[parseD(w.date).getDay()]})</div>
+          <div class="meta">${w.fat ? `体脂肪 ${w.fat}%` : ''} ${d != null ? `<span class="${d > 0 ? 'up' : 'down'}">${d > 0 ? '+' : ''}${d.toFixed(1)}</span>` : ''}</div></div>
+          <div class="val">${w.kg.toFixed(1)} kg</div>
+          <button class="del" data-del-weight="${w.date}" aria-label="削除">×</button></li>`;
+      }).join('')
+    : '<li class="empty-msg">まだ記録がありません</li>';
+}
+
+// ===== 画面: 食事 =====
+let mealDay = today();
+function renderMeal() {
+  const d = parseD(mealDay);
+  $('#day-label').textContent = mealDay === today() ? `今日 (${md(mealDay)})` : `${md(mealDay)} (${'日月火水木金土'[d.getDay()]})`;
+  $('#day-next').disabled = mealDay >= today();
+  const ms = mealsOn(mealDay), xs = exOn(mealDay);
+  const burned = sum(xs, 'kcal');
+  const tk = targetKcal() != null ? targetKcal() + burned : null;
+  $('#day-pfc').innerHTML = `<span>摂取 <b>${Math.round(sum(ms, 'kcal'))}</b>${tk ? ` / ${tk}` : ''} kcal</span>
+    ${burned ? `<span>運動 <b>${Math.round(burned)}</b> kcal</span>` : ''}
+    <span>P <b>${Math.round(sum(ms, 'p'))}</b>g</span><span>F <b>${Math.round(sum(ms, 'f'))}</b>g</span><span>C <b>${Math.round(sum(ms, 'c'))}</b>g</span>`;
+  const order = ['朝食', '昼食', '夕食', '間食'];
+  ms.sort((a, b) => order.indexOf(a.type) - order.indexOf(b.type));
+  $('#meal-list').innerHTML = ms.length
+    ? ms.map((m) => `<li>${m.photo ? `<img src="${m.photo}" alt="">` : ''}
+        <div class="grow"><div class="name">${esc(m.name)}</div><div class="meta">${m.type}${m.p != null ? ` ・ P${Math.round(m.p)} F${Math.round(m.f)} C${Math.round(m.c)}` : ''}</div></div>
+        <div class="val">${Math.round(m.kcal)} kcal</div>
+        <button class="star ${isFav(m.name) ? 'on' : ''}" data-fav-meal="${m.id}" aria-label="お気に入り">${isFav(m.name) ? '★' : '☆'}</button>
+        <button class="del" data-del-meal="${m.id}" aria-label="削除">×</button></li>`).join('')
+    : '<li class="empty-msg">この日の食事記録はありません</li>';
+  $('#ex-list').innerHTML = xs.map((x) => `<li><div class="ex-icon">${exInfo(x.name).icon}</div>
+      <div class="grow"><div class="name">${esc(x.name)}</div><div class="meta">運動 ・ ${x.minutes}分</div></div>
+      <div class="val down">-${Math.round(x.kcal)} kcal</div>
+      <button class="del" data-del-ex="${x.id}" aria-label="削除">×</button></li>`).join('');
+  renderFavs();
+}
+
+// ===== お気に入り =====
+let favEditing = false;
+const isFav = (name) => state.favorites.some((f) => f.name === name);
+function renderFavs() {
+  const el = $('#fav-list');
+  el.classList.toggle('editing', favEditing);
+  $('#fav-edit').textContent = favEditing ? '完了' : '編集';
+  $('#fav-edit').hidden = !state.favorites.length;
+  el.innerHTML = state.favorites.length
+    ? state.favorites.map((f) => `<button class="chip" data-fav-id="${f.id}">${esc(f.name)} <small>${Math.round(f.kcal)}kcal</small></button>`).join('')
+    : '<span class="sub">記録の ☆ をタップすると、ここにワンタップ登録用として追加されます</span>';
+}
+function toggleFav(meal) {
+  if (isFav(meal.name)) {
+    state.favorites = state.favorites.filter((f) => f.name !== meal.name);
+    toast('お気に入りから外しました');
+  } else {
+    state.favorites.push({ id: crypto.randomUUID(), name: meal.name, kcal: meal.kcal, p: meal.p, f: meal.f, c: meal.c });
+    toast(`「${meal.name}」をお気に入りに追加しました`);
+  }
+  save(); renderMeal();
+}
+function guessMealType() {
+  const h = new Date().getHours();
+  return h < 10 ? '朝食' : h < 15 ? '昼食' : h < 17 ? '間食' : '夕食';
+}
+
+// ===== 写真解析 (Claude API) =====
+let photoData = null; // {base64, thumb}
+let analyzed = null;
+function resizeImage(file, max, quality) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const s = Math.min(1, max / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.width * s); c.height = Math.round(img.height * s);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(img.src);
+      resolve(c.toDataURL('image/jpeg', quality));
+    };
+    img.onerror = reject;
+    img.src = URL.createObjectURL(file);
+  });
+}
+
+const FOOD_SCHEMA = {
+  type: 'object',
+  properties: {
+    is_food: { type: 'boolean', description: '画像に食べ物・飲み物が写っているか' },
+    items: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '料理名（日本語）' },
+          amount: { type: 'string', description: '推定量 例: 茶碗1杯(150g)' },
+          kcal: { type: 'number' },
+          protein_g: { type: 'number' },
+          fat_g: { type: 'number' },
+          carbs_g: { type: 'number' },
+        },
+        required: ['name', 'amount', 'kcal', 'protein_g', 'fat_g', 'carbs_g'],
+        additionalProperties: false,
+      },
+    },
+    comment: { type: 'string', description: 'ダイエット観点での一言アドバイス（日本語・60字以内）' },
+  },
+  required: ['is_food', 'items', 'comment'],
+  additionalProperties: false,
+};
+
+async function analyzePhoto() {
+  if (!state.ai.apiKey) { toast('先に「目標・設定」でAPIキーを設定してください'); return; }
+  const btn = $('#analyze-btn'), st = $('#analyze-status');
+  btn.disabled = true; st.textContent = '解析中…（10〜30秒ほどかかります）';
+  try {
+    const note = $('#photo-note').value.trim();
+    const out = await claudeJSON({
+      schema: FOOD_SCHEMA,
+      system: 'あなたは管理栄養士です。食事写真から料理ごとの量とカロリー・PFCを、日本の一般的な食品成分表を基準に現実的に推定してください。器の大きさや付け合わせ、調味料・油も考慮します。',
+      content: [
+        { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: photoData.base64 } },
+        { type: 'text', text: `この食事のカロリーを推定してください。${note ? `\n補足: ${note}` : ''}` },
+      ],
+    });
+    if (!out.is_food || !out.items.length) { st.textContent = '食べ物が写っていないようです。別の写真でお試しください。'; return; }
+    analyzed = out.items.map((i) => ({ ...i }));
+    $('#result-comment').textContent = out.comment;
+    $('#result-type').value = guessMealType();
+    renderResult();
+    $('#analyze-result').hidden = false;
+    st.textContent = '量や数値はタップして修正できます';
+  } catch (e) {
+    console.error(e);
+    st.textContent = apiErrorText(e);
+  } finally { btn.disabled = !photoData; }
+}
+function renderResult() {
+  $('#result-items').innerHTML = analyzed.map((it, i) => `<li>
+    <div class="grow"><input data-i="${i}" data-k="name" value="${esc(it.name)}"><div class="meta">${esc(it.amount)} ・ P${Math.round(it.protein_g)} F${Math.round(it.fat_g)} C${Math.round(it.carbs_g)}</div></div>
+    <input class="kcal-in" type="number" data-i="${i}" data-k="kcal" value="${Math.round(it.kcal)}" inputmode="numeric">
+    <button class="del" data-del-item="${i}" aria-label="削除">×</button></li>`).join('');
+  $('#result-total').textContent = Math.round(sum(analyzed, 'kcal'));
+}
+
+// ===== 画面: 設定 =====
+function renderSettings() {
+  const g = state.goal, lw = latestWeight();
+  $('#g-start').value = g?.startKg ?? lw?.kg ?? '';
+  $('#g-start-date').value = g?.startDate ?? today();
+  $('#g-target').value = g?.targetKg ?? '';
+  $('#g-date').value = g?.targetDate ?? addDays(today(), 90);
+  updatePace();
+  const p = state.profile;
+  $('#p-height').value = p.heightCm ?? '';
+  $('#p-age').value = p.age ?? '';
+  $('#p-sex').value = p.sex;
+  $('#p-activity').value = String(p.activity);
+  const b = bmr(), t = tdee(), tk = targetKcal();
+  $('#profile-calc').textContent = b ? `基礎代謝 約${Math.round(b)}kcal ・ 消費 約${Math.round(t)}kcal ・ 推奨摂取 ${tk}kcal/日` : '身長・年齢と体重を入れると推奨摂取カロリーを計算します';
+  $('#ai-key').value = state.ai.apiKey;
+  $('#ai-model').value = state.ai.model;
+}
+function updatePace() {
+  const cur = latestWeight()?.kg ?? Number($('#g-start').value);
+  const tgt = Number($('#g-target').value), date = $('#g-date').value;
+  if (!cur || !tgt || !date) { $('#goal-pace').textContent = ''; return; }
+  const days = daysBetween(today(), date);
+  if (days <= 0) { $('#goal-pace').textContent = '目標日は今日より後にしてください'; return; }
+  const perWeek = ((cur - tgt) / days) * 7;
+  const pctBody = Math.abs(perWeek) / cur * 100;
+  $('#goal-pace').innerHTML = `必要ペース: 週 ${Math.abs(perWeek).toFixed(2)}kg ${perWeek >= 0 ? '減' : '増'}` +
+    (pctBody > 1 ? ' <span class="up">（体重の1%/週を超えるため無理のない計画がおすすめです）</span>' : '');
+}
+
+// ===== ナビゲーション =====
+const titles = { home: 'ホーム', weight: '体重', meal: '食事・運動', report: '週間レポート', settings: '目標・設定' };
+let currentView = 'home';
+function go(view) {
+  currentView = view;
+  document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${view}`));
+  document.querySelectorAll('.tabbar button').forEach((b) => b.classList.toggle('on', b.dataset.view === view));
+  $('#page-title').textContent = titles[view];
+  render();
+  window.scrollTo(0, 0);
+}
+function render() {
+  ({ home: renderHome, weight: renderWeight, meal: renderMeal, report: renderReport, settings: renderSettings })[currentView]();
+  checkNewBadges();
+}
+
+// ===== イベント =====
+document.querySelectorAll('.tabbar button').forEach((b) => b.addEventListener('click', () => go(b.dataset.view)));
+document.querySelectorAll('[data-goto]').forEach((b) => b.addEventListener('click', () => go(b.dataset.goto)));
+
+$('#w-date').value = today();
+$('#weight-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const date = $('#w-date').value, kg = Number($('#w-kg').value), fat = $('#w-fat').value ? Number($('#w-fat').value) : null;
+  state.weights = state.weights.filter((w) => w.date !== date);
+  state.weights.push({ date, kg, fat });
+  if (!state.goal) toast('記録しました。目標も設定してみましょう');
+  else toast(`${md(date)} ${kg.toFixed(1)}kg を記録しました`);
+  save(); $('#w-kg').value = ''; $('#w-fat').value = ''; render();
+});
+$('#range-seg').addEventListener('click', (e) => {
+  const b = e.target.closest('button'); if (!b) return;
+  range = Number(b.dataset.range);
+  document.querySelectorAll('#range-seg button').forEach((x) => x.classList.toggle('on', x === b));
+  renderWeight();
+});
+document.addEventListener('click', (e) => {
+  const t = e.target;
+  if (t.dataset.delWeight && confirm(`${md(t.dataset.delWeight)} の記録を削除しますか？`)) {
+    state.weights = state.weights.filter((w) => w.date !== t.dataset.delWeight); save(); render();
+  }
+  if (t.dataset.delMeal && confirm('この食事記録を削除しますか？')) {
+    state.meals = state.meals.filter((m) => m.id !== t.dataset.delMeal); save(); render();
+  }
+  if (t.dataset.delItem != null) { analyzed.splice(Number(t.dataset.delItem), 1); renderResult(); }
+  if (t.dataset.delEx && confirm('この運動記録を削除しますか？')) {
+    state.exercises = state.exercises.filter((x) => x.id !== t.dataset.delEx); save(); render();
+  }
+  if (t.dataset.favMeal) toggleFav(state.meals.find((m) => m.id === t.dataset.favMeal));
+  const chip = t.closest('[data-fav-id]');
+  if (chip) {
+    const f = state.favorites.find((x) => x.id === chip.dataset.favId);
+    if (favEditing) {
+      state.favorites = state.favorites.filter((x) => x !== f); save();
+      if (!state.favorites.length) favEditing = false;
+      renderMeal();
+    } else {
+      const type = $('#m-type').value;
+      state.meals.push({ id: crypto.randomUUID(), date: mealDay, type, name: f.name, kcal: f.kcal, p: f.p, f: f.f, c: f.c, photo: null });
+      save(); renderMeal(); toast(`${type}に「${f.name}」を追加しました`);
+    }
+  }
+});
+$('#fav-edit').addEventListener('click', () => { favEditing = !favEditing; renderFavs(); });
+
+// 運動
+$('#ex-type').innerHTML = EXERCISES.map((e) => `<option value="${e.name}">${e.icon} ${e.name}</option>`).join('');
+const updateExPlaceholder = () => {
+  const min = Number($('#ex-min').value);
+  $('#ex-kcal').placeholder = min ? `約${exKcal($('#ex-type').value, min)}kcal` : 'kcal（自動）';
+};
+$('#ex-type').addEventListener('change', updateExPlaceholder);
+$('#ex-min').addEventListener('input', updateExPlaceholder);
+$('#ex-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const name = $('#ex-type').value, minutes = Number($('#ex-min').value);
+  const kcal = $('#ex-kcal').value ? Number($('#ex-kcal').value) : exKcal(name, minutes);
+  state.exercises.push({ id: crypto.randomUUID(), date: mealDay, name, minutes, kcal });
+  save(); $('#ex-min').value = ''; $('#ex-kcal').value = ''; updateExPlaceholder(); renderMeal();
+  toast(`${name} ${minutes}分（${kcal}kcal）を記録しました`);
+});
+
+// アドバイス・レポート
+$('#advice-btn').addEventListener('click', askAdvice);
+$('#wk-ai-btn').addEventListener('click', askReport);
+$('#wk-prev').addEventListener('click', () => { weekStart = addDays(weekStart, -7); renderReport(); });
+$('#wk-next').addEventListener('click', () => { if (weekStart < mondayOf(today())) { weekStart = addDays(weekStart, 7); renderReport(); } });
+
+$('#photo-input').addEventListener('change', async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  const full = await resizeImage(f, 1280, 0.85);
+  const thumb = await resizeImage(f, 160, 0.7);
+  photoData = { base64: full.split(',')[1], thumb };
+  $('#photo-preview').src = full; $('#photo-preview').hidden = false; $('#photo-hint').hidden = true;
+  $('#analyze-btn').disabled = false; $('#analyze-result').hidden = true; $('#analyze-status').textContent = '';
+});
+$('#analyze-btn').addEventListener('click', analyzePhoto);
+$('#result-items').addEventListener('input', (e) => {
+  const { i, k } = e.target.dataset; if (i == null) return;
+  analyzed[i][k] = k === 'kcal' ? Number(e.target.value) : e.target.value;
+  $('#result-total').textContent = Math.round(sum(analyzed, 'kcal'));
+});
+$('#save-result').addEventListener('click', () => {
+  if (!analyzed?.length) return;
+  const type = $('#result-type').value, date = mealDay;
+  analyzed.forEach((it, idx) => state.meals.push({
+    id: crypto.randomUUID(), date, type, name: it.name, kcal: it.kcal,
+    p: it.protein_g, f: it.fat_g, c: it.carbs_g, photo: idx === 0 ? photoData.thumb : null,
+  }));
+  save(); toast(`${type}に ${Math.round(sum(analyzed, 'kcal'))}kcal を記録しました`);
+  analyzed = null; photoData = null;
+  $('#analyze-result').hidden = true; $('#photo-preview').hidden = true; $('#photo-hint').hidden = false;
+  $('#photo-input').value = ''; $('#photo-note').value = ''; $('#analyze-btn').disabled = true; $('#analyze-status').textContent = '';
+  renderMeal();
+});
+$('#m-type').value = guessMealType();
+$('#meal-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  state.meals.push({ id: crypto.randomUUID(), date: mealDay, type: $('#m-type').value, name: $('#m-name').value.trim(), kcal: Number($('#m-kcal').value), p: null, f: null, c: null, photo: null });
+  save(); $('#m-name').value = ''; $('#m-kcal').value = ''; renderMeal(); toast('追加しました');
+});
+$('#day-prev').addEventListener('click', () => { mealDay = addDays(mealDay, -1); renderMeal(); });
+$('#day-next').addEventListener('click', () => { if (mealDay < today()) { mealDay = addDays(mealDay, 1); renderMeal(); } });
+
+['#g-start', '#g-target', '#g-date'].forEach((s) => $(s).addEventListener('input', updatePace));
+$('#goal-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  state.goal = { startKg: Number($('#g-start').value), startDate: $('#g-start-date').value, targetKg: Number($('#g-target').value), targetDate: $('#g-date').value };
+  save(); toast('目標を保存しました'); renderSettings();
+});
+$('#profile-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  state.profile = { heightCm: Number($('#p-height').value) || null, age: Number($('#p-age').value) || null, sex: $('#p-sex').value, activity: Number($('#p-activity').value) };
+  save(); toast('プロフィールを保存しました'); renderSettings();
+});
+$('#ai-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  state.ai = { apiKey: $('#ai-key').value.trim(), model: $('#ai-model').value };
+  save(); toast('AI設定を保存しました');
+});
+$('#export-btn').addEventListener('click', () => {
+  const { ai, ...data } = state; // APIキーは書き出さない
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = `diet-backup-${today()}.json`; a.click();
+  URL.revokeObjectURL(a.href);
+});
+$('#import-input').addEventListener('change', async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    const data = JSON.parse(await f.text());
+    if (!Array.isArray(data.weights)) throw new Error();
+    if (!confirm('現在のデータをバックアップの内容で置き換えますか？')) return;
+    state = { ...defaultState(), ...data, ai: state.ai }; save(); toast('読み込みました'); render();
+  } catch { toast('ファイルの形式が正しくありません'); }
+  e.target.value = '';
+});
+$('#reset-btn').addEventListener('click', () => {
+  if (confirm('すべての記録と設定を削除します。元に戻せません。よろしいですか？')) {
+    localStorage.removeItem(KEY); state = defaultState(); idb('readwrite', (s) => s.clear()); render(); toast('削除しました');
+  }
+});
+// 習慣
+document.querySelectorAll('[data-water]').forEach((b) => b.addEventListener('click', () => {
+  setHabit(today(), 'water', Math.max(0, (habit(today()).water ?? 0) + Number(b.dataset.water)));
+  renderHabits(); checkNewBadges();
+}));
+$('#h-sleep').addEventListener('change', (e) => { setHabit(today(), 'sleep', e.target.value === '' ? null : Number(e.target.value)); renderHabits(); renderAdvice(); });
+$('#h-steps').addEventListener('change', (e) => { setHabit(today(), 'steps', e.target.value === '' ? null : Number(e.target.value)); renderHabits(); checkNewBadges(); });
+
+// 体型
+$('#b-date').value = today();
+$('#b-photo').addEventListener('change', async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  bodyPhoto = await resizeImage(f, 900, 0.8);
+  $('#b-photo-label').classList.add('has');
+  $('#b-photo-label').firstChild.textContent = '✅ 写真を選択済み（タップで変更）';
+});
+$('#body-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const num = (id) => ($(id).value ? Number($(id).value) : null);
+  const vals = { waist: num('#b-waist'), hip: num('#b-hip'), thigh: num('#b-thigh'), arm: num('#b-arm') };
+  if (!bodyPhoto && Object.values(vals).every((v) => v == null)) { toast('サイズか写真を入力してください'); return; }
+  const id = crypto.randomUUID();
+  let photoId = null;
+  if (bodyPhoto) { photoId = id; await photoPut(id, bodyPhoto); }
+  state.body.push({ id, date: $('#b-date').value, ...vals, photoId });
+  save(); toast('体型を記録しました');
+  bodyPhoto = null; $('#b-photo').value = '';
+  $('#b-photo-label').classList.remove('has');
+  $('#b-photo-label').firstChild.textContent = '📷 体型写真を追加（任意）';
+  ['#b-waist', '#b-hip', '#b-thigh', '#b-arm'].forEach((s) => ($(s).value = ''));
+  $('#cmp-b').value = id; renderBody(); checkNewBadges();
+});
+$('#cmp-a').addEventListener('change', renderCompare);
+$('#cmp-b').addEventListener('change', renderCompare);
+$('#compare').addEventListener('click', async (e) => {
+  const id = e.target.dataset.delBody;
+  if (!id || !confirm('この体型記録（写真を含む）を削除しますか？')) return;
+  const b = state.body.find((x) => x.id === id);
+  if (b?.photoId) await photoDel(b.photoId);
+  state.body = state.body.filter((x) => x.id !== id); save(); renderBody();
+});
+
+let resizeTimer;
+window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(render, 150); });
+
+if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js');
+go('home');
