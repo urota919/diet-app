@@ -1000,7 +1000,11 @@ function mergeState(local, remote) {
     const map = new Map(a.map((x) => [keyOf(x), x]));
     for (const x of b) {
       const k = keyOf(x), cur = map.get(k);
-      if (!cur || atOf(x) > atOf(cur)) { map.set(k, x); if (!(deleted[prefix + k] >= atOf(x))) changed++; }
+      if (!cur || atOf(x) > atOf(cur)) {
+        // QR同期では食事写真を送らないので、こちらにある写真は残す
+        map.set(k, cur?.photo && !('photo' in x) ? { ...x, photo: cur.photo } : x);
+        if (!(deleted[prefix + k] >= atOf(x))) changed++;
+      }
     }
     return [...map.values()].filter((x) => {
       const gone = deleted[prefix + keyOf(x)] >= atOf(x);
@@ -1070,11 +1074,208 @@ async function receiveSync(file) {
   // 同期ファイル、またはバックアップファイルを受け付ける
   const remote = payload?.type === 'diet-app-sync' ? payload.data : payload;
   if (!remote || !Array.isArray(remote.weights)) { toast('ダイエット管理の同期ファイルではありません'); return; }
+  applyRemote(remote);
+}
+// 受け取った記録をこの端末の記録とまとめる（ファイル・QR共通）
+function applyRemote(remote) {
   const m = mergeState(state, remote);
   state = { ...m.state, ai: state.ai, syncInfo: { ...state.syncInfo, received: Date.now() } };
   save(); render();
   const n = m.changed();
   toast(n ? `取り込みました（${n}件を追加・更新）` : '取り込みました（新しい記録はありませんでした）');
+  return n;
+}
+
+// ===== QRコードで同期（変わった分だけを、数枚のQRコードに分けて送る） =====
+const QR_PREFIX = 'DSY1';
+const QR_CHUNK = 380; // 1枚あたりの文字数（カメラで読み取りやすい粗さに抑える）
+
+// since以降に追加・変更・削除された分（since=0 はすべて）。食事写真は大きいので送らない
+function buildDelta(since) {
+  const recent = (x) => since === 0 || atOf(x) >= since;
+  const pick = (arr = []) => arr.filter(recent);
+  const pickMap = (obj = {}) => Object.fromEntries(Object.entries(obj).filter(([, v]) => recent(v)));
+  const data = {
+    weights: pick(state.weights),
+    meals: pick(state.meals).map(({ photo, ...m }) => m),
+    exercises: pick(state.exercises),
+    favorites: pick(state.favorites),
+    body: pick(state.body),
+    habits: pickMap(state.habits),
+    reports: pickMap(state.reports),
+    deleted: Object.fromEntries(Object.entries(state.deleted ?? {}).filter(([, t]) => since === 0 || t >= since)),
+    badgesSeen: state.badgesSeen,
+  };
+  for (const k of ['goal', 'profile', 'advice']) if (state[k] && recent(state[k])) data[k] = state[k];
+  const count = data.weights.length + data.meals.length + data.exercises.length + data.favorites.length + data.body.length
+    + Object.keys(data.habits).length + Object.keys(data.reports).length + Object.keys(data.deleted).length
+    + ['goal', 'profile', 'advice'].filter((k) => data[k]).length;
+  return { data, count };
+}
+
+const bytesToB64 = (bytes) => {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+};
+const b64ToBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+const streamBytes = async (bytes, transform) => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(transform)).arrayBuffer());
+
+async function packFrames(payload) {
+  let bytes = new TextEncoder().encode(JSON.stringify(payload)), z = 0;
+  if ('CompressionStream' in window) { bytes = await streamBytes(bytes, new CompressionStream('deflate-raw')); z = 1; }
+  const b64 = bytesToB64(bytes);
+  const id = Math.random().toString(36).slice(2, 6);
+  const n = Math.max(1, Math.ceil(b64.length / QR_CHUNK));
+  return [...Array(n)].map((_, i) => `${QR_PREFIX}|${id}|${z}|${i + 1}|${n}|${b64.slice(i * QR_CHUNK, (i + 1) * QR_CHUNK)}`);
+}
+async function unpackFrames(z, parts) {
+  let bytes = b64ToBytes(parts.join(''));
+  if (z === '1') bytes = await streamBytes(bytes, new DecompressionStream('deflate-raw'));
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+// --- 送る側 ---
+let qrTimer = null, qrSendTime = 0;
+function drawQR(canvas, text, qrcode) {
+  const qr = qrcode(0, 'L'); // 画面表示は汚れないので誤り訂正は最小にして粗くする
+  qr.addData(text, 'Byte');
+  qr.make();
+  const n = qr.getModuleCount(), quiet = 4, px = Math.max(2, Math.floor(canvas.width / (n + quiet * 2)));
+  const size = (n + quiet * 2) * px;
+  canvas.width = canvas.height = size;
+  const g = canvas.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, size, size);
+  g.fillStyle = '#000';
+  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (qr.isDark(r, c)) g.fillRect((c + quiet) * px, (r + quiet) * px, px, px);
+}
+function qrSinceOf(v) {
+  if (v === 'last') return state.syncInfo?.qrSent ?? 0;
+  if (v === 'all') return 0;
+  return Date.now() - Number(v) * 86400000;
+}
+async function showQRSend() {
+  stopQRSend();
+  const sel = $('#qr-range');
+  const hasLast = !!state.syncInfo?.qrSent;
+  sel.querySelector('[value="last"]').hidden = !hasLast;
+  if (!hasLast && sel.value === 'last') sel.value = '7';
+  const since = qrSinceOf(sel.value);
+  const { data, count } = buildDelta(since);
+  qrSendTime = Date.now();
+  const info = $('#qr-send-info'), canvas = $('#qr-canvas');
+  if (!count) {
+    canvas.hidden = true;
+    info.textContent = 'この期間に送る変更はありません。期間を広げてください。';
+    $('#qr-frame').textContent = '';
+    return;
+  }
+  const { default: qrcode } = await import('./vendor/qrcode.mjs');
+  const frames = await packFrames({ type: 'diet-app-sync', version: 1, delta: true, since, data });
+  canvas.hidden = false;
+  info.textContent = `${count}件の変更 ・ QRコード ${frames.length}枚${frames.length > 1 ? '（自動で切り替わります）' : ''}`;
+  let i = 0;
+  const show = () => {
+    canvas.width = Math.min(360, Math.floor(window.innerWidth * 0.8));
+    drawQR(canvas, frames[i], qrcode);
+    $('#qr-frame').textContent = frames.length > 1 ? `${i + 1} / ${frames.length}` : '';
+    i = (i + 1) % frames.length;
+  };
+  show();
+  if (frames.length > 1) qrTimer = setInterval(show, 650);
+}
+function stopQRSend() { clearInterval(qrTimer); qrTimer = null; }
+
+// --- 受け取る側 ---
+let scanStream = null, scanLoop = null, scanSession = null;
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    if (document.querySelector(`script[src="${src}"]`)) return resolve();
+    const s = document.createElement('script');
+    s.src = src; s.onload = resolve; s.onerror = reject;
+    document.head.appendChild(s);
+  });
+}
+async function startQRScan() {
+  const st = $('#qr-scan-status');
+  scanSession = null;
+  $('#qr-progress').style.width = '0';
+  st.textContent = 'カメラを起動しています…';
+  try {
+    scanStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
+  } catch (e) {
+    console.error(e);
+    st.textContent = e.name === 'NotAllowedError' ? 'カメラの使用が許可されていません。ブラウザの設定でカメラを許可してください。' : 'カメラを起動できませんでした。';
+    return;
+  }
+  const video = $('#qr-video');
+  video.srcObject = scanStream;
+  await video.play().catch(() => {});
+  let detector = null;
+  try {
+    if ('BarcodeDetector' in window && (await BarcodeDetector.getSupportedFormats()).includes('qr_code')) detector = new BarcodeDetector({ formats: ['qr_code'] });
+  } catch { /* 使えなければ jsQR */ }
+  if (!detector) await loadScript('vendor/jsQR.js');
+  st.textContent = '送る側の画面のQRコードにカメラを向けてください';
+  const canvas = document.createElement('canvas'), g = canvas.getContext('2d', { willReadFrequently: true });
+  let busy = false;
+  scanLoop = setInterval(async () => {
+    if (busy || !video.videoWidth) return;
+    busy = true;
+    try {
+      if (detector) {
+        for (const c of await detector.detect(video)) await onQRText(c.rawValue);
+      } else {
+        const s = Math.min(1, 720 / video.videoWidth);
+        canvas.width = Math.round(video.videoWidth * s); canvas.height = Math.round(video.videoHeight * s);
+        g.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const img = g.getImageData(0, 0, canvas.width, canvas.height);
+        const res = window.jsQR(img.data, img.width, img.height, { inversionAttempts: 'dontInvert' });
+        if (res) await onQRText(res.data);
+      }
+    } catch (e) { console.error(e); }
+    busy = false;
+  }, 150);
+}
+async function onQRText(text) {
+  const [pre, id, z, iStr, nStr, chunk] = String(text).split('|');
+  if (pre !== QR_PREFIX || chunk == null) { $('#qr-scan-status').textContent = 'ダイエット管理のQRコードではありません'; return; }
+  const i = Number(iStr), n = Number(nStr);
+  if (!scanSession || scanSession.id !== id) scanSession = { id, z, n, parts: new Array(n) };
+  scanSession.parts[i - 1] = chunk;
+  const got = scanSession.parts.filter((p) => p != null).length;
+  $('#qr-progress').style.width = `${(got / n) * 100}%`;
+  $('#qr-scan-status').textContent = got < n ? `読み取り中… ${got} / ${n}（そのままカメラを向けてください）` : '取り込み中…';
+  if (got < n) return;
+  const { z: zz, parts } = scanSession;
+  stopQRScan();
+  try {
+    const payload = await unpackFrames(zz, parts);
+    if (payload?.type !== 'diet-app-sync' || !payload.data) throw new Error('bad payload');
+    const added = applyRemote(payload.data);
+    $('#qr-scan-status').textContent = added ? `取り込みました（${added}件を追加・更新）` : '取り込みました（新しい記録はありませんでした）';
+    $('#qr-progress').style.width = '100%';
+  } catch (e) {
+    console.error(e);
+    $('#qr-scan-status').textContent = '読み取ったデータを取り込めませんでした。もう一度お試しください。';
+  }
+}
+function stopQRScan() {
+  clearInterval(scanLoop); scanLoop = null;
+  scanStream?.getTracks().forEach((t) => t.stop()); scanStream = null;
+  const v = $('#qr-video'); if (v) v.srcObject = null;
+}
+function openQR(mode) {
+  $('#qr-modal').hidden = false;
+  $('#qr-send').hidden = mode !== 'send';
+  $('#qr-scan').hidden = mode !== 'scan';
+  document.body.style.overflow = 'hidden';
+  if (mode === 'send') showQRSend(); else startQRScan();
+}
+function closeQR() {
+  stopQRSend(); stopQRScan();
+  $('#qr-modal').hidden = true;
+  document.body.style.overflow = '';
 }
 
 // ===== 画面: 設定 =====
@@ -1410,6 +1611,17 @@ $('#sync-input').addEventListener('change', async (e) => {
   const f = e.target.files[0]; if (!f) return;
   await receiveSync(f);
   e.target.value = '';
+});
+
+// QR同期
+$('#qr-send-btn').addEventListener('click', () => openQR('send'));
+$('#qr-scan-btn').addEventListener('click', () => openQR('scan'));
+$('#qr-close').addEventListener('click', closeQR);
+$('#qr-range').addEventListener('change', showQRSend);
+$('#qr-done').addEventListener('click', () => {
+  // 次回「前回送ってから」を選ぶと、このQRを表示した時点以降の変更だけを送る
+  state.syncInfo = { ...state.syncInfo, qrSent: qrSendTime, sent: Date.now() };
+  save(); renderSyncInfo(); closeQR(); toast('送信済みにしました');
 });
 
 let resizeTimer;

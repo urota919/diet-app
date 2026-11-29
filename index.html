@@ -357,6 +357,14 @@
 
       <div class="card">
         <div class="card-head"><h2>🔄 パソコンとスマホの同期</h2></div>
+        <h3 class="sub-h">QRコードで同期（変わった分だけ）</h3>
+        <div class="grid2 tight">
+          <button class="btn primary" id="qr-send-btn">QRコードを表示</button>
+          <button class="btn primary" id="qr-scan-btn">QRコードを読み取る</button>
+        </div>
+        <p class="sub">記録した端末でQRコードを表示し、もう一方の端末のカメラで読み取ります。食事写真は送りません。</p>
+
+        <h3 class="sub-h">ファイルで同期（すべての記録）</h3>
         <ol class="steps">
           <li>記録した端末で「同期ファイルを送る」</li>
           <li>LINE・メール・AirDrop・Googleドライブなどで、もう一方の端末にファイルを渡す</li>
@@ -390,6 +398,38 @@
   </nav>
 
   <div id="toast" class="toast"></div>
+
+  <!-- QRコード同期 -->
+  <div id="qr-modal" class="modal" hidden>
+    <div class="modal-box">
+      <div class="card-head">
+        <h2>QRコードで同期</h2>
+        <button class="icon-btn" id="qr-close" aria-label="閉じる">×</button>
+      </div>
+      <div id="qr-send">
+        <label class="inline-label">送る範囲
+          <select id="qr-range">
+            <option value="last">前回QRで送ってから</option>
+            <option value="1">直近1日</option>
+            <option value="3">直近3日</option>
+            <option value="7" selected>直近7日</option>
+            <option value="30">直近30日</option>
+            <option value="all">すべて（枚数が多くなります）</option>
+          </select>
+        </label>
+        <div class="qr-wrap"><canvas id="qr-canvas" width="320" height="320"></canvas></div>
+        <div class="qr-frame" id="qr-frame"></div>
+        <p class="sub center" id="qr-send-info"></p>
+        <p class="sub center">もう一方の端末で「QRコードを読み取る」を押し、カメラを向けてください。</p>
+        <button class="btn block" id="qr-done">読み取れたら「完了」</button>
+      </div>
+      <div id="qr-scan">
+        <div class="qr-video-wrap"><video id="qr-video" playsinline muted></video><div class="qr-aim"></div></div>
+        <div class="bar"><div id="qr-progress"></div></div>
+        <p class="sub center" id="qr-scan-status"></p>
+      </div>
+    </div>
+  </div>
 
   <script type="module" src="app.js"></script>
 </body>
