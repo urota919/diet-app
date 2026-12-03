@@ -2042,39 +2042,93 @@ window.addEventListener('resize', () => {
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js');
 // ===== 歩数計（アプリを開いている間、加速度センサーで歩数を数える） =====
 // ブラウザのアプリは閉じている間は動けないため、数えられるのは画面を開いている間だけ
-const PEDO_KEY = 'diet-pedo-on'; // この端末だけの設定（同期しない）
-const pedo = { on: false, smooth: 9.8, base: 9.8, above: false, last: -1e9, streak: 0, session: 0, unsaved: 0, got: false, wake: null, uiTimer: null };
+const PEDO_KEY = 'diet-pedo-on';        // この端末だけの設定（同期しない）
+const PEDO_FACTOR_KEY = 'diet-pedo-factor'; // 100歩の補正で求めた倍率（端末ごと）
+const PEDO_IDLE_MS = 5 * 60 * 1000;         // 5分歩かなければ画面の点灯をやめる
+const pedo = {
+  on: false, smooth: 9.8, base: 9.8, prevT: null, above: false, peakV: 0, peakT: 0, last: -1e9, streak: 0, ref: 0,
+  session: 0, raw: 0, frac: 0, unsaved: 0, got: false, wake: null, uiTimer: null, lastStepAt: 0, idle: false,
+  factor: Number(localStorage.getItem(PEDO_FACTOR_KEY)) || 1, calib: null,
+};
 function renderPedo() {
   const btn = $('#pedo-btn'); if (!btn) return;
   btn.textContent = pedo.on ? '⏸ 歩数計をオフ' : '👣 歩数計をオン';
   btn.classList.toggle('on', pedo.on);
-  if (pedo.on && pedo.got) $('#pedo-status').textContent = `数えています（今回 ${pedo.session.toLocaleString()}歩）。画面を開いたままにしてください`;
-  else if (pedo.on) $('#pedo-status').textContent = '数えています。画面を開いたままにしてください';
+  $('#pedo-calib-box').hidden = !pedo.on;
+  const c = pedo.calib;
+  $('#pedo-calib').hidden = !!c;
+  $('#pedo-calib-run').hidden = !c;
+  if (c) $('#pedo-calib-msg').textContent = `いつも通り100歩、心の中で数えながら歩いてください（いま検出 ${pedo.raw - c.raw0}歩）`;
+  else $('#pedo-calib-msg').textContent = pedo.factor !== 1 ? `補正済み（×${pedo.factor.toFixed(2)}）` : '';
+  if (!pedo.on) return;
+  if (pedo.idle) $('#pedo-status').textContent = '5分以上歩いていないので画面の点灯をやめました（画面が消えると数えられません）';
+  else if (pedo.got) $('#pedo-status').textContent = `数えています（今回 ${pedo.session.toLocaleString()}歩）。画面を開いたままにしてください`;
+  else $('#pedo-status').textContent = '数えています。画面を開いたままにしてください';
 }
+// n = センサーで検出した歩数。補正の倍率を掛け、端数は持ち越して足す
 function addSteps(n) {
-  const d = today(), h = habit(d);
-  state.habits[d] = { ...h, steps: (h.steps ?? 0) + n, at: Date.now() };
-  pedo.session += n; pedo.unsaved += n;
-  if (pedo.unsaved >= 10) { save(); pedo.unsaved = 0; }
+  pedo.raw += n; pedo.lastStepAt = Date.now();
+  if (pedo.idle) { pedo.idle = false; keepScreenOn(); }
+  pedo.frac += n * pedo.factor;
+  const whole = Math.floor(pedo.frac); pedo.frac -= whole;
+  if (whole > 0) {
+    const d = today(), h = habit(d);
+    state.habits[d] = { ...h, steps: (h.steps ?? 0) + whole, at: Date.now() };
+    pedo.session += whole; pedo.unsaved += whole;
+    if (pedo.calib) pedo.calib.added += whole;
+    if (pedo.unsaved >= 10) { save(); pedo.unsaved = 0; }
+  }
   // 画面の更新は0.5秒に1回まで
   if (!pedo.uiTimer) pedo.uiTimer = setTimeout(() => { pedo.uiTimer = null; if (currentView === 'home') renderHabits(); renderPedo(); }, 500);
 }
+// 揺れの「山」ごとに1歩かどうかを判定する
+// ・歩行中は0.38秒未満の間隔の山は同じ1歩の2つ目の揺れ（着地と蹴り出し）とみなす
+// ・最近の歩数の山より明らかに小さい山（75%未満）は数えない
+// ・4歩続いて初めて歩行とみなす（置いた・振った等の単発の揺れは数えない）
 function onMotion(e) {
   const a = e.accelerationIncludingGravity;
   if (!a || a.x == null) return;
   pedo.got = true;
+  const now = e.timeStamp || performance.now();
+  const dt = pedo.prevT == null ? 1 / 60 : Math.min(0.1, Math.max(0.004, (now - pedo.prevT) / 1000)); pedo.prevT = now;
   const m = Math.hypot(a.x, a.y, a.z);
-  pedo.smooth = pedo.smooth * 0.75 + m * 0.25; // 細かい揺れをならす
-  pedo.base = pedo.base * 0.97 + m * 0.03;     // 重力分（ゆっくり追従）
-  const v = pedo.smooth - pedo.base, now = e.timeStamp || performance.now();
-  if (!pedo.above && v > 1.0 && now - pedo.last > 280) {
-    pedo.above = true;
-    if (now - pedo.last > 2000) pedo.streak = 0; // 2秒以上空いたら歩行の途切れ
-    pedo.last = now; pedo.streak++;
-    // 4歩続いて初めて歩行とみなす（スマホを置いた・振った等の単発の揺れは数えない）
-    if (pedo.streak === 4) addSteps(4); else if (pedo.streak > 4) addSteps(1);
-  } else if (pedo.above && v < 0.3) pedo.above = false;
+  pedo.smooth += (dt / (0.05 + dt)) * (m - pedo.smooth); // 細かい揺れをならす（センサーの頻度によらず約0.05秒）
+  pedo.base += (dt / (0.6 + dt)) * (m - pedo.base);      // 重力分（ゆっくり追従）
+  const v = pedo.smooth - pedo.base;
+  if (!pedo.above) { if (v > 0.8) { pedo.above = true; pedo.peakV = v; pedo.peakT = now; } return; }
+  if (v > pedo.peakV) { pedo.peakV = v; pedo.peakT = now; }
+  if (v >= 0.3) return;
+  pedo.above = false; // 山が終わった
+  const gap = pedo.peakT - pedo.last;
+  if (gap > 2000) { pedo.streak = 0; pedo.ref = 0; } // 2秒以上空いたら歩行の途切れ
+  if (gap <= 380) return;
+  if (pedo.ref && pedo.peakV < 0.75 * pedo.ref) return;
+  pedo.ref = pedo.ref ? Math.max(pedo.peakV, pedo.ref * 0.9) : pedo.peakV;
+  pedo.last = pedo.peakT; pedo.streak++;
+  if (pedo.streak === 4) addSteps(4); else if (pedo.streak > 4) addSteps(1);
 }
+// 100歩の補正: 実際の100歩に対してセンサーが何歩と数えたかで倍率を決める
+function calibStart() {
+  pedo.calib = { raw0: pedo.raw, added: 0 };
+  renderPedo();
+}
+function calibFinish() {
+  const c = pedo.calib; if (!c) return;
+  const detected = pedo.raw - c.raw0;
+  pedo.calib = null;
+  if (detected < 30) { toast('歩数をほとんど検出できませんでした。スマホを持って歩いてからもう一度お試しください'); renderPedo(); return; }
+  pedo.factor = Math.min(3, Math.max(0.3, Math.round((100 / detected) * 100) / 100));
+  localStorage.setItem(PEDO_FACTOR_KEY, String(pedo.factor));
+  // 補正中に足した分を、実際の100歩に置き換える
+  const d = today(), h = habit(d);
+  state.habits[d] = { ...h, steps: Math.max(0, (h.steps ?? 0) - c.added + 100), at: Date.now() };
+  pedo.session += 100 - c.added; pedo.frac = 0;
+  save(); pedo.unsaved = 0;
+  if (currentView === 'home') renderHabits();
+  renderPedo();
+  toast(`補正しました：100歩を${detected}歩と数えていたので、×${pedo.factor.toFixed(2)}で数えます`);
+}
+function calibCancel() { pedo.calib = null; renderPedo(); }
 async function keepScreenOn() {
   try { if (pedo.on && 'wakeLock' in navigator && !pedo.wake) { pedo.wake = await navigator.wakeLock.request('screen'); pedo.wake.addEventListener('release', () => { pedo.wake = null; }); } } catch { /* 使えない端末もある */ }
 }
@@ -2086,7 +2140,7 @@ async function pedoStart(fromUser) {
     catch { return; }
   }
   if (pedo.on) return;
-  pedo.on = true; pedo.got = false; pedo.session = 0; pedo.streak = 0; pedo.last = -1e9;
+  pedo.on = true; pedo.got = false; pedo.session = 0; pedo.streak = 0; pedo.last = -1e9; pedo.ref = 0; pedo.prevT = null; pedo.idle = false; pedo.lastStepAt = Date.now();
   window.addEventListener('devicemotion', onMotion);
   localStorage.setItem(PEDO_KEY, '1');
   await keepScreenOn();
@@ -2094,7 +2148,7 @@ async function pedoStart(fromUser) {
   setTimeout(() => { if (pedo.on && !pedo.got) $('#pedo-status').textContent = 'センサーの値が届きません。この端末では歩数計を使えない可能性があります'; }, 3000);
 }
 function pedoStop() {
-  pedo.on = false;
+  pedo.on = false; pedo.calib = null;
   window.removeEventListener('devicemotion', onMotion);
   localStorage.removeItem(PEDO_KEY);
   pedo.wake?.release().catch(() => {}); pedo.wake = null;
@@ -2103,9 +2157,20 @@ function pedoStop() {
   renderPedo();
 }
 $('#pedo-btn').addEventListener('click', () => (pedo.on ? pedoStop() : pedoStart(true)));
+$('#pedo-calib').addEventListener('click', calibStart);
+$('#pedo-calib-done').addEventListener('click', calibFinish);
+$('#pedo-calib-cancel').addEventListener('click', calibCancel);
+// しばらく歩いていなければ画面の点灯をやめて電池の消耗を防ぐ（歩数計はオンのまま）
+setInterval(() => {
+  if (pedo.on && !pedo.idle && !pedo.calib && Date.now() - pedo.lastStepAt > PEDO_IDLE_MS) {
+    pedo.idle = true;
+    pedo.wake?.release().catch(() => {}); pedo.wake = null;
+    renderPedo();
+  }
+}, 30000);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { if (pedo.unsaved) { save(); pedo.unsaved = 0; } }
-  else keepScreenOn(); // 戻ってきたら画面の点灯を再び保つ
+  else if (!pedo.idle) keepScreenOn(); // 戻ってきたら画面の点灯を再び保つ
 });
 // 前回オンにしていたら、開いたときに自動で再開（Androidは許可不要）
 if (localStorage.getItem(PEDO_KEY)) pedoStart(false);

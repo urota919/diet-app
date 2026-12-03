@@ -202,6 +202,10 @@ textarea { resize: vertical; margin-top: 10px; }
 .pedo .btn { flex: 0 0 auto; }
 .pedo .btn.on { background: var(--accent); border-color: var(--accent); color: #fff; }
 .pedo .sub { margin: 0; }
+.pedo-calib { padding-top: 6px; }
+.pedo-calib .link-btn { padding-left: 0; }
+#pedo-calib-run { display: flex; gap: 8px; margin: 4px 0; }
+#pedo-calib-run[hidden] { display: none; }
 .url-box { display: block; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 12px; word-break: break-all; margin: 8px 0; user-select: all; }
 
 /* 習慣 */

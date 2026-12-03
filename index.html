@@ -87,6 +87,14 @@
             <button type="button" class="btn sm" id="pedo-btn">👣 歩数計をオン</button>
             <span class="sub" id="pedo-status">アプリを開いている間、スマホのセンサーで歩数を数えて今日の歩数に足します</span>
           </div>
+          <div class="pedo-calib" id="pedo-calib-box" hidden>
+            <button type="button" class="link-btn" id="pedo-calib">📏 歩数のずれを補正する（100歩歩くだけ）</button>
+            <div id="pedo-calib-run" hidden>
+              <button type="button" class="btn sm primary" id="pedo-calib-done">100歩歩いた</button>
+              <button type="button" class="btn sm" id="pedo-calib-cancel">やめる</button>
+            </div>
+            <div class="sub" id="pedo-calib-msg"></div>
+          </div>
         </div>
       </div>
 
