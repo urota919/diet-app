@@ -147,6 +147,17 @@
         </div>
       </div>
 
+      <div class="card" id="bal-card">
+        <div class="card-head"><h2>⚖️ カロリー収支と計算上の体重</h2></div>
+        <div class="grid3" id="bal-stats"></div>
+        <div id="bal-chart" class="chart"></div>
+        <div class="legend">
+          <span><i class="lg-avg"></i>実際（7日平均）</span>
+          <span><i class="lg-calc"></i>計算上の体重</span>
+        </div>
+        <p class="sub" id="bal-note"></p>
+      </div>
+
       <div class="card">
         <div class="card-head"><h2>体型の記録</h2></div>
         <form id="body-form" class="stack">
@@ -213,6 +224,18 @@
       </div>
 
       <div class="card">
+        <div class="card-head"><h2>🏷️ 市販品をバーコードで記録</h2></div>
+        <div class="grid2 tight">
+          <button type="button" class="btn primary" id="bc-scan-btn">バーコードを読み取る</button>
+          <label class="btn file-btn">🏷️ 成分表示だけ撮る<input type="file" id="bc-label-only" accept="image/*" capture="environment" hidden></label>
+        </div>
+        <div id="bc-status" class="sub"></div>
+        <label class="btn file-btn block-top" id="bc-label-wrap" hidden>📷 栄養成分表示を撮る<input type="file" id="bc-label" accept="image/*" capture="environment" hidden></label>
+        <div id="bc-product" hidden></div>
+        <p class="sub">初めての商品は、パッケージの「栄養成分表示」を撮るとAIが表示どおりの数値を読み取り、バーコードと一緒に覚えます。2回目からはバーコードを読むだけで記録できます。<span id="bc-count"></span></p>
+      </div>
+
+      <div class="card">
         <div class="card-head"><h2>手入力で記録</h2></div>
         <form id="meal-form" class="stack" data-enter="next">
           <select id="m-type">
@@ -241,6 +264,29 @@
           <button class="link-btn" id="fav-edit">編集</button>
         </div>
         <div id="fav-list" class="chips"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>💡 次の食事を提案</h2></div>
+        <div id="sg-remain" class="sg-remain"></div>
+        <div class="form-row">
+          <select id="sg-type">
+            <option value="朝食">朝食</option>
+            <option value="昼食">昼食</option>
+            <option value="夕食">夕食</option>
+            <option value="間食">間食</option>
+          </select>
+          <select id="sg-style">
+            <option value="おまかせ">おまかせ</option>
+            <option value="自炊">自炊</option>
+            <option value="コンビニ">コンビニ</option>
+            <option value="外食">外食</option>
+          </select>
+        </div>
+        <input type="text" id="sg-wish" class="mt8" placeholder="希望（任意）例: 麺類がいい、さっぱりしたもの" autocomplete="off">
+        <button type="button" class="btn primary block" id="sg-btn">AIに提案してもらう</button>
+        <div id="sg-status" class="sub"></div>
+        <div id="sg-list"></div>
       </div>
 
       <div class="card">
@@ -426,6 +472,22 @@
   </nav>
 
   <div id="toast" class="toast"></div>
+
+  <!-- バーコード読み取り -->
+  <div id="bc-modal" class="modal" hidden>
+    <div class="modal-box">
+      <div class="card-head">
+        <h2>バーコードを読み取る</h2>
+        <button class="icon-btn" id="bc-close" aria-label="閉じる">×</button>
+      </div>
+      <div class="qr-video-wrap bc-video"><video id="bc-video" playsinline muted></video><div class="bc-aim"></div></div>
+      <p class="sub center" id="bc-scan-status"></p>
+      <div class="form-row mt8">
+        <input type="text" id="bc-manual" inputmode="numeric" placeholder="読めないときは番号を入力（JAN 13桁など）" autocomplete="off">
+        <button type="button" class="btn" id="bc-manual-btn">決定</button>
+      </div>
+    </div>
+  </div>
 
   <!-- QRコード同期 -->
   <div id="qr-modal" class="modal" hidden>

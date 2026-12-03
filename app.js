@@ -14,6 +14,7 @@ const defaultState = () => ({
   badgesSeen: [],
   deleted: {},   // 削除の記録（同期で削除を反映するため） { 'm:<id>': 削除時刻 }
   syncInfo: {},
+  products: [],        // バーコードで覚えた市販品 {code, name, unit, kcal, p, f, c, at}
   customExercises: [], // AIで調べた・自分で入れた運動 {name, mets, note, at}  // この端末の同期履歴（同期ファイルには含めない）
   goal: null,    // {startKg, startDate, targetKg, targetDate}
   profile: { heightCm: null, age: null, sex: 'male', activity: 1.375 },
@@ -716,6 +717,13 @@ function renderReport() {
     cell('平均水分', s.water != null ? `${Math.round(s.water)}<small>ml</small>` : '--'),
     cell('平均睡眠', s.sleep != null ? `${s.sleep.toFixed(1)}<small>時間</small>` : '--'),
     cell('平均歩数', s.steps != null ? `${Math.round(s.steps).toLocaleString()}<small>歩</small>` : '--'),
+    (() => {
+      // その週のカロリー収支（食事を記録した日のみ。今日は途中なので除く）
+      const bs = s.dates.filter((d) => d < today()).map(dailyBalance).filter((x) => x != null);
+      if (!bs.length) return cell('カロリー収支', '--', 'プロフィールと食事の記録で計算');
+      const tot = bs.reduce((x, y) => x + y, 0);
+      return cell('カロリー収支', `<span class="${tot > 0 ? 'up' : 'down'}">${tot > 0 ? '+' : ''}${Math.round(tot).toLocaleString()}</span><small>kcal</small>`, `≒ ${(tot / 7200 > 0 ? '+' : '') + (tot / 7200).toFixed(2)}kg（${bs.length}日分）`);
+    })(),
   ].join('');
   drawWeekChart($('#wk-chart'), s);
   renderBadges();
@@ -799,6 +807,7 @@ function syncGoalWeight() {
 let range = 30;
 function renderWeight() {
   drawChart($('#weight-chart'), range);
+  renderBalance();
   renderBody();
   const ws = sortedWeights().reverse();
   $('#weight-list').innerHTML = ws.length
@@ -840,6 +849,7 @@ function renderMeal() {
       <button class="del" data-del-ex="${x.id}" aria-label="削除">×</button></li>`).join('');
   renderFavs();
   renderDishes();
+  renderSuggest();
 }
 
 // ===== お気に入り =====
@@ -1173,6 +1183,333 @@ function saveMRows() {
   toast(`${type}に${filled.length}品・${total}kcalを記録しました`);
 }
 
+// ===== 1日の目安（カロリー・PFC）と残り =====
+// たんぱく質は体重×1.2g、脂質はカロリーの25%、炭水化物は残り
+function nutritionTargets() {
+  const tk = targetKcal(); if (!tk) return null;
+  const kg = latestWeight()?.kg ?? 60;
+  const p = Math.round(kg * 1.2), f = Math.round((tk * 0.25) / 9);
+  return { kcal: tk, p, f, c: Math.max(0, Math.round((tk - p * 4 - f * 9) / 4)) };
+}
+function remainingFor(date) {
+  const ms = mealsOn(date), burned = sum(exOn(date), 'kcal');
+  const eaten = { kcal: sum(ms, 'kcal'), p: sum(ms, 'p'), f: sum(ms, 'f'), c: sum(ms, 'c') };
+  const t = nutritionTargets();
+  if (!t) return { eaten, target: null, left: null };
+  const target = { ...t, kcal: t.kcal + burned };
+  return { eaten, target, left: { kcal: target.kcal - eaten.kcal, p: t.p - eaten.p, f: t.f - eaten.f, c: t.c - eaten.c } };
+}
+// この食事に使えるカロリーの目安: 残りを「まだ記録していない主食事（朝25%・昼35%・夕40%）」で割り振る
+function mealBudget(type, leftKcal, date = mealDay) {
+  if (type === '間食') return Math.max(80, Math.min(250, Math.round((leftKcal * 0.15) / 10) * 10));
+  const W = { 朝食: 0.25, 昼食: 0.35, 夕食: 0.4 };
+  const done = new Set(mealsOn(date).map((m) => m.type));
+  const open = Object.keys(W).filter((t) => t === type || !done.has(t));
+  const share = W[type] / open.reduce((a, t) => a + W[t], 0);
+  const cap = (nutritionTargets()?.kcal ?? 2000) * 0.5;
+  return Math.max(250, Math.round(Math.min(leftKcal * share, cap) / 10) * 10);
+}
+// ===== 次の食事の提案 =====
+let sgResults = [];
+function renderSuggest() {
+  const r = remainingFor(mealDay), el = $('#sg-remain');
+  if (!r.left) { el.innerHTML = '<span class="sub">「目標・設定」でプロフィールと目標を入れると、残りのカロリーに合わせて提案します。</span>'; return; }
+  const L = r.left, g = (v) => (v > 0 ? `あと${Math.round(v)}g` : `${Math.round(-v)}gオーバー`);
+  el.innerHTML = L.kcal > 0
+    ? `${mealDay === today() ? '今日' : md(mealDay)}は <b>あと ${Math.round(L.kcal)}kcal</b><br><span class="sub">たんぱく質 ${g(L.p)} ・ 脂質 ${g(L.f)} ・ 炭水化物 ${g(L.c)}</span>`
+    : `${mealDay === today() ? '今日' : md(mealDay)}は目安を <b>${Math.round(-L.kcal)}kcal</b> 超えています<br><span class="sub">軽めで、たんぱく質と野菜中心のメニューを提案します</span>`;
+}
+const SUGGEST_SCHEMA = {
+  type: 'object',
+  properties: {
+    suggestions: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: 'メニュー名（20字以内）' },
+          comment: { type: 'string', description: 'このメニューをすすめる理由（40字以内）' },
+          items: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                name: { type: 'string' }, amount: { type: 'string', description: '量 例: 1杯(150g)' },
+                kcal: { type: 'number' }, protein_g: { type: 'number' }, fat_g: { type: 'number' }, carbs_g: { type: 'number' },
+              },
+              required: ['name', 'amount', 'kcal', 'protein_g', 'fat_g', 'carbs_g'], additionalProperties: false,
+            },
+          },
+        },
+        required: ['title', 'comment', 'items'], additionalProperties: false,
+      },
+    },
+  },
+  required: ['suggestions'], additionalProperties: false,
+};
+async function askSuggest() {
+  const st = $('#sg-status'), btn = $('#sg-btn');
+  if (!aiReady()) { st.textContent = NO_KEY_MSG; return; }
+  const type = $('#sg-type').value, style = $('#sg-style').value, wish = $('#sg-wish').value.trim();
+  const r = remainingFor(mealDay);
+  const budget = r.left ? mealBudget(type, r.left.kcal) : { 朝食: 450, 昼食: 650, 夕食: 650, 間食: 150 }[type];
+  const eatenList = mealsOn(mealDay).map((m) => `${m.type}:${m.name}${m.qty && m.qty !== 1 ? `×${m.qty}` : ''}(${Math.round(m.kcal)}kcal)`).join('、') || 'まだなし';
+  const fav = frequentDishes(12).map((d) => `${d.name}(約${d.kcal}kcal)`).join('、');
+  const lines = [
+    `${type}のメニューを3つ提案してください。`,
+    `この食事の目安: 約${budget}kcal（±10%程度）`,
+    r.left ? `今日の残り: ${Math.round(r.left.kcal)}kcal、たんぱく質${Math.round(r.left.p)}g、脂質${Math.round(r.left.f)}g、炭水化物${Math.round(r.left.c)}g（マイナスは超過）` : '',
+    `今日食べたもの: ${eatenList}`,
+    `スタイル: ${style === 'おまかせ' ? '自炊・コンビニ・外食から幅広く' : style}${style === 'コンビニ' ? '（日本のコンビニで買える商品の組み合わせ）' : ''}${style === '外食' ? '（日本の一般的な定食屋・チェーン店で頼めるもの）' : ''}`,
+    fav ? `この人がよく食べる料理（好みの参考）: ${fav}` : '',
+    wish ? `本人の希望: ${wish}` : '',
+    '不足している栄養素（特にたんぱく質）を補い、超過しているものは控えめにしてください。3つは互いに違うタイプにしてください。各品目のカロリーとPFCは一般的な値で推定してください。',
+  ].filter(Boolean).join('\n');
+  btn.disabled = true; st.textContent = '提案を考えています…'; $('#sg-list').innerHTML = '';
+  try {
+    const out = await aiJSON({ onStatus: (m) => (st.textContent = m), schema: SUGGEST_SCHEMA, system: COACH_SYSTEM, text: lines });
+    sgResults = (out.suggestions ?? []).filter((s) => s.items?.length).slice(0, 3);
+    st.textContent = sgResults.length ? `${type}の目安 約${budget}kcal で提案しました` : '提案を作れませんでした。もう一度お試しください';
+    renderSuggestList();
+  } catch (e) { console.error(e); st.textContent = apiErrorText(e); }
+  finally { btn.disabled = false; }
+}
+function renderSuggestList() {
+  $('#sg-list').innerHTML = sgResults.map((s, i) => {
+    const t = (k) => Math.round(s.items.reduce((a, it) => a + (it[k] || 0), 0));
+    return `<div class="sg-item">
+      <h3>${esc(s.title)}</h3>
+      <div class="sub">${esc(s.comment)}</div>
+      <ul>${s.items.map((it) => `<li>${esc(it.name)}（${esc(it.amount)}）${Math.round(it.kcal)}kcal</li>`).join('')}</ul>
+      <div class="sg-foot"><span>合計 <b>${t('kcal')}</b> kcal ・ P${t('protein_g')} F${t('fat_g')} C${t('carbs_g')}</span>
+        <button type="button" class="btn sm primary" data-sg-save="${i}">これを記録</button></div>
+    </div>`;
+  }).join('');
+}
+function saveSuggest(i) {
+  const s = sgResults[i]; if (!s) return;
+  const type = $('#sg-type').value;
+  for (const it of s.items) {
+    state.meals.push({ id: crypto.randomUUID(), date: mealDay, type, name: it.name, qty: 1, unit: it.amount, kcal: Math.round(it.kcal),
+      p: it.protein_g, f: it.fat_g, c: it.carbs_g, photo: null, at: Date.now() });
+  }
+  save(); renderMeal();
+  toast(`${type}に「${s.title}」（${Math.round(s.items.reduce((a, it) => a + it.kcal, 0))}kcal）を記録しました`);
+}
+
+// ===== カロリー収支と計算上の体重 =====
+// 1日の収支 = 食べた量 −（基礎代謝×活動量 ＋ 記録した運動）。食事を記録した日だけ計算する
+function weightOn(date) {
+  const ws = sortedWeights();
+  let w = null;
+  for (const x of ws) { if (x.date <= date) w = x.kg; else break; }
+  return w ?? ws[0]?.kg ?? null;
+}
+function avgWeight7(date) {
+  const from = addDays(date, -6);
+  const ws = state.weights.filter((w) => w.date >= from && w.date <= date);
+  return ws.length ? ws.reduce((a, w) => a + w.kg, 0) / ws.length : null;
+}
+function dailyBalance(date) {
+  const ms = mealsOn(date); if (!ms.length) return null;
+  const p = state.profile, kg = weightOn(date);
+  if (!p.heightCm || !p.age || !kg) return null;
+  const b = 10 * kg + 6.25 * p.heightCm - 5 * p.age + (p.sex === 'male' ? 5 : -161);
+  return sum(ms, 'kcal') - (b * Number(p.activity) + sum(exOn(date), 'kcal'));
+}
+function renderBalance() {
+  const card = $('#bal-card');
+  const p = state.profile;
+  if (!p.heightCm || !p.age || !state.weights.length) {
+    $('#bal-stats').innerHTML = ''; $('#bal-chart').innerHTML = '';
+    $('#bal-note').textContent = '「目標・設定」で身長・年齢を入れて体重と食事を記録すると、カロリー収支と計算上の体重を表示します。';
+    return;
+  }
+  const end = addDays(today(), -1); // 今日はまだ途中なので昨日まで
+  const firstDate = [state.weights[0]?.date, ...state.weights.map((w) => w.date), ...state.meals.map((m) => m.date)].filter(Boolean).sort()[0];
+  let start = range ? addDays(today(), -range) : firstDate;
+  if (start < firstDate) start = firstDate;
+  const days = [];
+  for (let d = start; d <= end; d = addDays(d, 1)) days.push(d);
+  if (days.length < 2) { $('#bal-stats').innerHTML = ''; $('#bal-chart').innerHTML = ''; $('#bal-note').textContent = '2日以上の記録がたまると表示します。'; return; }
+  const startAvg = avgWeight7(start) ?? weightOn(start);
+  let cum = 0, logged = 0;
+  const calc = [], act = [];
+  for (const d of days) {
+    const b = dailyBalance(d);
+    if (b != null) { cum += b; logged++; }
+    calc.push({ date: d, kg: startAvg + cum / 7200 });
+    const a = avgWeight7(d); if (a != null) act.push({ date: d, kg: a });
+  }
+  const actChange = act.length >= 2 ? act.at(-1).kg - act[0].kg : null;
+  const signed = (n, k = 1) => `<span class="${n > 0 ? 'up' : 'down'}">${n > 0 ? '+' : ''}${n.toFixed(k)}</span>`;
+  const cell = (label, val, sub = '') => `<div><div class="label">${label}</div><div class="mid">${val}</div>${sub ? `<div class="sub">${sub}</div>` : ''}</div>`;
+  $('#bal-stats').innerHTML = [
+    cell('期間の収支', `<span class="${cum > 0 ? 'up' : 'down'}">${cum > 0 ? '+' : ''}${Math.round(cum).toLocaleString()}</span><small>kcal</small>`, `1日平均 ${logged ? Math.round(cum / logged) : 0}kcal`),
+    cell('計算上の変化', `${signed(cum / 7200)}<small>kg</small>`),
+    cell('実際の変化', actChange != null ? `${signed(actChange)}<small>kg</small>` : '--', '7日平均の差'),
+  ].join('');
+  drawLines($('#bal-chart'), days[0], days.at(-1), [{ pts: act, cls: 'act-line' }, { pts: calc, cls: 'calc-line' }]);
+  let note = `食事を記録した ${logged}/${days.length}日分で計算（今日は途中なので除外）。脂肪1kg≒7,200kcalとして換算しています。`;
+  if (actChange != null && logged >= 7) {
+    const diff = actChange - cum / 7200;
+    if (diff > 0.8) note += ' 実際の体重が計算より重めです。食事の記録漏れや、量を少なめに見積もっていないか確認してみましょう。';
+    else if (diff < -0.8) note += ' 実際の体重が計算より軽めです。活動量の設定が低すぎる可能性があります。';
+    else note += ' 計算と実際がほぼ一致しています。記録がうまくできています。';
+  }
+  $('#bal-note').textContent = note;
+}
+// 2本の折れ線（同じ日付の軸）
+function drawLines(el, start, end, series) {
+  const W = el.clientWidth || 320, H = el.clientHeight || 160, m = { l: 34, r: 8, t: 10, b: 20 };
+  const all = series.flatMap((s) => s.pts.map((p) => p.kg));
+  if (!all.length) { el.innerHTML = ''; return; }
+  let lo = Math.min(...all), hi = Math.max(...all);
+  const pad = Math.max((hi - lo) * 0.15, 0.4); lo -= pad; hi += pad;
+  const span = Math.max(daysBetween(start, end), 1);
+  const x = (d) => m.l + (daysBetween(start, d) / span) * (W - m.l - m.r);
+  const y = (v) => m.t + (1 - (v - lo) / (hi - lo)) * (H - m.t - m.b);
+  const grid = [0, 0.5, 1].map((f) => { const v = lo + (hi - lo) * f; return `<line x1="${m.l}" x2="${W - m.r}" y1="${y(v)}" y2="${y(v)}"/><text x="${m.l - 4}" y="${y(v) + 3}" text-anchor="end">${v.toFixed(1)}</text>`; }).join('');
+  const nX = Math.min(4, span + 1);
+  const ticks = [...Array(nX)].map((_, i) => { const d = addDays(start, Math.round((span * i) / Math.max(nX - 1, 1))); return `<text x="${x(d)}" y="${H - 4}" text-anchor="middle">${md(d)}</text>`; }).join('');
+  const path = (pts) => pts.map((p, i) => `${i ? 'L' : 'M'}${x(p.date).toFixed(1)},${y(p.kg).toFixed(1)}`).join('');
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}"><g class="grid axis">${grid}</g><g class="axis">${ticks}</g>${series.map((s) => (s.pts.length ? `<path class="${s.cls}" d="${path(s.pts)}"/>` : '')).join('')}</svg>`;
+}
+
+// ===== 市販品: バーコード＋栄養成分表示 =====
+let bcStream = null, bcLoop = null, bcPending = null, bcCurrent = null;
+const BC_FORMATS = ['ean_13', 'ean_8', 'upc_a', 'upc_e'];
+function validBarcode(code) {
+  if (!/^\d{8}$|^\d{12,13}$/.test(code)) return false;
+  const d = code.split('').map(Number), check = d.pop();
+  // GTIN のチェックディジット（右から奇数桁×3）
+  const s = d.reverse().reduce((a, v, i) => a + v * (i % 2 === 0 ? 3 : 1), 0);
+  return (10 - (s % 10)) % 10 === check;
+}
+function renderBcCount() {
+  const n = (state.products ?? []).length;
+  $('#bc-count').textContent = n ? `（覚えた商品 ${n}件）` : '';
+}
+async function openBarcode() {
+  bcPending = null;
+  $('#bc-modal').hidden = false; document.body.style.overflow = 'hidden';
+  $('#bc-manual').value = '';
+  const st = $('#bc-scan-status');
+  let formats = [], det = null;
+  const BD = window.BarcodeDetector;
+  try { if (typeof BD === 'function') { formats = (await BD.getSupportedFormats()).filter((f) => BC_FORMATS.includes(f)); if (formats.length) det = new BD({ formats }); } } catch { formats = []; det = null; }
+  if (!det) { st.textContent = 'この端末のブラウザではカメラでのバーコード読み取りが使えません。下の欄にバーコードの数字を入力してください。'; return; }
+  st.textContent = 'カメラを起動しています…';
+  try { bcStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false }); }
+  catch (e) { st.textContent = e.name === 'NotAllowedError' ? 'カメラの使用が許可されていません。ブラウザの設定でカメラを許可してください。' : 'カメラを起動できませんでした。'; return; }
+  const video = $('#bc-video'); video.srcObject = bcStream; await video.play().catch(() => {});
+  st.textContent = 'バーコードを枠の中に合わせてください';
+  let busy = false;
+  bcLoop = setInterval(async () => {
+    if (busy || !video.videoWidth) return; busy = true;
+    try {
+      for (const c of await det.detect(video)) {
+        const code = String(c.rawValue).replace(/\D/g, '');
+        if (validBarcode(code)) { closeBarcode(); handleBarcode(code); break; }
+      }
+    } catch (e) { console.error(e); }
+    busy = false;
+  }, 200);
+}
+function closeBarcode() {
+  clearInterval(bcLoop); bcLoop = null;
+  bcStream?.getTracks().forEach((t) => t.stop()); bcStream = null;
+  $('#bc-video').srcObject = null;
+  $('#bc-modal').hidden = true; document.body.style.overflow = '';
+}
+function handleBarcode(code) {
+  const p = (state.products ?? []).find((x) => x.code === code);
+  $('#bc-label-wrap').hidden = true;
+  if (p) { $('#bc-status').textContent = ''; showProduct({ ...p }, false); return; }
+  bcPending = { code };
+  $('#bc-product').hidden = true;
+  $('#bc-status').textContent = `初めての商品です（${code}）。パッケージの「栄養成分表示」を撮ってください。`;
+  $('#bc-label-wrap').hidden = false;
+}
+const LABEL_SCHEMA = {
+  type: 'object',
+  properties: {
+    is_label: { type: 'boolean', description: '栄養成分表示が読み取れたか' },
+    product_name: { type: 'string', description: '商品名（写っていなければ推測できる一般名。不明なら空）' },
+    basis: { type: 'string', description: '表示の単位 例: 1個当たり、100g当たり、1食分(30g)当たり' },
+    kcal: { type: 'number', description: '表示されているエネルギー(kcal)' },
+    protein_g: { type: 'number' }, fat_g: { type: 'number' },
+    carbs_g: { type: 'number', description: '炭水化物。糖質と食物繊維が別記なら合計' },
+    package_multiplier: { type: 'number', description: '包装全体（1個・1袋など、ふつうに1回で食べる量）にするための倍率。表示が1個当たりなら1。100g当たりで内容量が書いてあれば 内容量÷100。わからなければ1' },
+    package_desc: { type: 'string', description: '倍率を掛けた後の量の説明 例: 1個(110g)、1袋(60g)' },
+  },
+  required: ['is_label', 'product_name', 'basis', 'kcal', 'protein_g', 'fat_g', 'carbs_g', 'package_multiplier', 'package_desc'],
+  additionalProperties: false,
+};
+async function readLabel(file) {
+  const st = $('#bc-status');
+  if (!aiReady()) { st.textContent = NO_KEY_MSG; return; }
+  st.textContent = '栄養成分表示を読み取っています…';
+  try {
+    const img = await resizeImage(file, 1600, 0.9);
+    const out = await aiJSON({
+      onStatus: (m) => (st.textContent = m),
+      schema: LABEL_SCHEMA,
+      system: 'あなたは食品パッケージの栄養成分表示を正確に読み取る係です。推定はせず、写真に書かれている数値をそのまま読み取ります。',
+      image: img.split(',')[1],
+      text: 'この写真の栄養成分表示を読み取ってください。内容量が分かれば、包装全体（ふつう1回で食べる量）にするための倍率も答えてください。',
+    });
+    if (!out.is_label || !(out.kcal >= 0)) { st.textContent = '栄養成分表示を読み取れませんでした。表示全体がはっきり写るように撮り直してください。'; return; }
+    const k = out.package_multiplier > 0 && out.package_multiplier < 20 ? out.package_multiplier : 1;
+    const product = {
+      code: bcPending?.code ?? null, name: out.product_name || '市販品',
+      unit: out.package_desc || out.basis, kcal: Math.round(out.kcal * k), p: out.protein_g * k, f: out.fat_g * k, c: out.carbs_g * k,
+      source: `${out.basis} ${out.kcal}kcal${k !== 1 ? ` ×${Math.round(k * 100) / 100}` : ''}`,
+    };
+    $('#bc-label-wrap').hidden = true;
+    st.textContent = '読み取りました。商品名や数値を確認して記録してください。';
+    showProduct(product, true);
+  } catch (e) { console.error(e); st.textContent = apiErrorText(e); }
+}
+function showProduct(p, isNew) {
+  bcCurrent = { ...p, isNew };
+  const box = $('#bc-product');
+  box.hidden = false;
+  box.innerHTML = `
+    <input id="bc-name" value="${esc(p.name)}" placeholder="商品名" autocomplete="off">
+    <div class="sub mt8">${esc(p.unit || '1個')}あたり ・ P${Math.round(p.p ?? 0)} F${Math.round(p.f ?? 0)} C${Math.round(p.c ?? 0)}${p.source ? `（成分表示: ${esc(p.source)}）` : ''}${p.code ? ` ・ ${p.code}` : ''}</div>
+    <div class="bc-row">数量 <input class="bc-qty" id="bc-qty" value="1" inputmode="decimal" data-num autocomplete="off"> × <input class="bc-kcal" id="bc-kcal" value="${p.kcal}" inputmode="numeric" data-num data-int autocomplete="off"> kcal</div>
+    <div class="bc-row"><select id="bc-type"><option>朝食</option><option>昼食</option><option>夕食</option><option>間食</option></select>
+      <button type="button" class="btn primary" id="bc-save">記録する（<span id="bc-total">${p.kcal}</span>kcal）</button></div>
+    ${p.code ? '<button type="button" class="link-btn" id="bc-relabel">成分表示を撮り直す</button>' : ''}`;
+  $('#bc-type').value = guessMealType();
+  const upd = () => { $('#bc-total').textContent = Math.round((toNum($('#bc-qty').value) || 1) * (toNum($('#bc-kcal').value, true) ?? 0)); };
+  $('#bc-qty').addEventListener('input', upd); $('#bc-kcal').addEventListener('input', upd);
+  $('#bc-save').addEventListener('click', saveProduct);
+  $('#bc-relabel')?.addEventListener('click', () => { bcPending = { code: p.code }; box.hidden = true; $('#bc-label-wrap').hidden = false; $('#bc-status').textContent = '栄養成分表示を撮ってください'; });
+}
+function saveProduct() {
+  const c = bcCurrent; if (!c) return;
+  const name = $('#bc-name').value.trim() || '市販品';
+  const qty = toNum($('#bc-qty').value) || 1;
+  const unitKcal = toNum($('#bc-kcal').value, true);
+  if (unitKcal == null) { toast('カロリーを入力してください'); $('#bc-kcal').focus(); return; }
+  const r = c.kcal > 0 ? unitKcal / c.kcal : 1; // カロリーを直したらPFCも同じ比率で
+  const unit = { p: c.p != null ? c.p * r : null, f: c.f != null ? c.f * r : null, c: c.c != null ? c.c * r : null };
+  if (c.code) {
+    // バーコードと一緒に覚える（次回から読むだけで記録）
+    state.products = [...(state.products ?? []).filter((x) => x.code !== c.code),
+      { code: c.code, name, unit: c.unit, kcal: unitKcal, ...unit, source: c.source ?? null, at: Date.now() }];
+  }
+  const type = $('#bc-type').value;
+  state.meals.push({ id: crypto.randomUUID(), date: mealDay, type, name, qty, unit: c.unit, kcal: Math.round(unitKcal * qty),
+    p: unit.p != null ? unit.p * qty : null, f: unit.f != null ? unit.f * qty : null, c: unit.c != null ? unit.c * qty : null, photo: null, at: Date.now() });
+  save();
+  $('#bc-product').hidden = true; $('#bc-status').textContent = ''; bcCurrent = null; bcPending = null;
+  renderMeal(); renderBcCount();
+  toast(`${type}に「${name}」${qty !== 1 ? `×${qty}` : ''}（${Math.round(unitKcal * qty)}kcal）を記録しました`);
+}
+
 // ===== 解析結果の編集 =====
 const PORTIONS = [[0.5, '半分'], [0.75, '少なめ'], [1, '普通'], [1.25, '多め'], [1.5, '大盛り'], [2, '2倍']];
 function itemValues(it) {
@@ -1267,6 +1604,7 @@ function mergeState(local, remote) {
       meals: mergeList(local.meals, remote.meals, (x) => x.id, 'm:'),
       exercises: mergeList(local.exercises, remote.exercises, (x) => x.id, 'x:'),
       customExercises: mergeList(local.customExercises, remote.customExercises, (x) => x.name, 'ce:'),
+      products: mergeList(local.products, remote.products, (x) => x.code, 'pr:'),
       body: mergeList(local.body, remote.body, (x) => x.id, 'b:'),
       favorites: mergeList(local.favorites, remote.favorites, (x) => x.name, 'f:'),
       habits: mergeMap(local.habits, remote.habits),
@@ -1339,6 +1677,7 @@ function buildDelta(since) {
     meals: pick(state.meals).map(({ photo, ...m }) => m),
     exercises: pick(state.exercises),
     customExercises: pick(state.customExercises),
+    products: pick(state.products),
     favorites: pick(state.favorites),
     body: pick(state.body),
     habits: pickMap(state.habits),
@@ -1590,7 +1929,7 @@ function refreshAll() {
 // 画面サイズの変化ではグラフだけ描き直す（スマホのキーボード開閉で入力欄を消さない）
 function redrawCharts() {
   if (currentView === 'home') drawChart($('#home-chart'), 14, { dots: true });
-  if (currentView === 'weight') drawChart($('#weight-chart'), range);
+  if (currentView === 'weight') { drawChart($('#weight-chart'), range); renderBalance(); }
   if (currentView === 'report') drawWeekChart($('#wk-chart'), weekStats(weekStart));
 }
 
@@ -2029,6 +2368,24 @@ document.addEventListener('keydown', (e) => {
   // 食事の手入力は行を増やしながら入れるので、最後の欄でも送信せずキーボードを閉じるだけ
   else if (form.dataset.enter === 'next') { e.preventDefault(); el.blur(); }
 });
+
+// 次の食事の提案
+$('#sg-btn').addEventListener('click', askSuggest);
+$('#sg-list').addEventListener('click', (e) => { const b = e.target.closest('[data-sg-save]'); if (b) saveSuggest(Number(b.dataset.sgSave)); });
+$('#sg-type').value = guessMealType();
+// バーコード
+$('#bc-scan-btn').addEventListener('click', openBarcode);
+$('#bc-close').addEventListener('click', closeBarcode);
+$('#bc-manual-btn').addEventListener('click', () => {
+  const code = String(toNum($('#bc-manual').value, true) ?? '').replace(/\D/g, '');
+  const raw = $('#bc-manual').value.normalize('NFKC').replace(/\D/g, '');
+  const c = raw || code;
+  if (!validBarcode(c)) { $('#bc-scan-status').textContent = 'バーコードの数字が正しくないようです（8桁・12桁・13桁）。もう一度確認してください'; return; }
+  closeBarcode(); handleBarcode(c);
+});
+$('#bc-label').addEventListener('change', async (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) await readLabel(f); });
+$('#bc-label-only').addEventListener('change', async (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) { bcPending = null; await readLabel(f); } });
+renderBcCount();
 
 let resizeTimer;
 let lastWidth = window.innerWidth;
