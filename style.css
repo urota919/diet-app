@@ -107,7 +107,7 @@ textarea { resize: vertical; margin-top: 10px; }
 .form-row { display: flex; gap: 8px; flex-wrap: wrap; }
 .form-row > * { flex: 1 1 100px; }
 .form-row > .btn { flex: 0 0 auto; }
-#w-date, #m-name, #ex-type { flex-basis: 100%; }
+#w-date, #m-name, #ex-type, #ex-custom { flex-basis: 100%; }
 .stack { display: flex; flex-direction: column; gap: 10px; }
 .stack label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
 
@@ -196,6 +196,13 @@ textarea { resize: vertical; margin-top: 10px; }
 #qr-scan .bar { margin-top: 12px; }
 .stack label.btn { display: block; color: var(--text); font-size: 15px; }
 .steps { margin: 0 0 12px; padding-left: 20px; font-size: 13px; line-height: 1.7; }
+
+/* 歩数計 */
+.pedo { display: flex; align-items: center; gap: 10px; padding-top: 8px; border-top: 1px solid var(--line); margin-top: 4px; }
+.pedo .btn { flex: 0 0 auto; }
+.pedo .btn.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.pedo .sub { margin: 0; }
+.url-box { display: block; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 12px; word-break: break-all; margin: 8px 0; user-select: all; }
 
 /* 習慣 */
 .habit-row { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); }

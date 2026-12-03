@@ -83,6 +83,10 @@
             </div>
             <input type="text" id="h-steps" inputmode="numeric" placeholder="歩" class="sm-in" data-num data-int autocomplete="off">
           </div>
+          <div class="pedo">
+            <button type="button" class="btn sm" id="pedo-btn">👣 歩数計をオン</button>
+            <span class="sub" id="pedo-status">アプリを開いている間、スマホのセンサーで歩数を数えて今日の歩数に足します</span>
+          </div>
         </div>
       </div>
 
@@ -235,11 +239,13 @@
         <div class="card-head"><h2>運動を記録</h2></div>
         <form id="ex-form" class="form-row">
           <select id="ex-type"></select>
+          <input type="text" id="ex-custom" placeholder="運動の名前（例: テニス、ボルダリング）" autocomplete="off" hidden>
           <input type="text" id="ex-min" placeholder="分" inputmode="numeric" required data-num data-int autocomplete="off">
           <input type="text" id="ex-kcal" placeholder="kcal（自動）" inputmode="numeric" data-num data-int autocomplete="off">
           <button class="btn" type="submit">追加</button>
         </form>
-        <div class="sub">消費カロリーは運動強度(METs)×体重×時間で自動計算します。分かる場合は直接入力も可。</div>
+        <div id="ex-status" class="sub"></div>
+        <div class="sub">消費カロリーは運動強度(METs)×体重×時間で自動計算します。リストにない運動はAIが強度を調べて計算し、次からリストに追加されます。カロリーを直接入れた場合は、時間を変えると自動で計算し直します。</div>
       </div>
 
       <div class="card">
@@ -383,6 +389,13 @@
         </div>
         <p class="sub">取り込むと、両方の記録をまとめます（上書きはしません）。同じ記録は新しく更新した方が残り、削除した記録は相手側でも削除されます。APIキーと体型写真は送りません。</p>
         <p class="sub" id="sync-info"></p>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>👣 歩数の自動取り込み（上級者向け）</h2></div>
+        <p class="sub">MacroDroid や Tasker などの自動化アプリから、次のアドレスを開くと今日の歩数を取り込めます（数字の部分を歩数に置き換えます）。</p>
+        <code class="url-box" id="steps-url"></code>
+        <p class="sub">日付を指定する場合は末尾に <code>&amp;date=2026-12-03</code> を付けます。取り込んだ歩数は、その日の歩数として上書きされます。</p>
       </div>
 
       <div class="card">

@@ -13,7 +13,8 @@ const defaultState = () => ({
   body: [],      // {id, date, waist, hip, thigh, arm, photoId}  写真本体は IndexedDB
   badgesSeen: [],
   deleted: {},   // 削除の記録（同期で削除を反映するため） { 'm:<id>': 削除時刻 }
-  syncInfo: {},  // この端末の同期履歴（同期ファイルには含めない）
+  syncInfo: {},
+  customExercises: [], // AIで調べた・自分で入れた運動 {name, mets, note, at}  // この端末の同期履歴（同期ファイルには含めない）
   goal: null,    // {startKg, startDate, targetKg, targetDate}
   profile: { heightCm: null, age: null, sex: 'male', activity: 1.375 },
   ai: { provider: 'gemini', apiKey: '', model: 'claude-opus-5-5', geminiKey: '', geminiModel: 'gemini-3.5-flash-lite' },
@@ -149,7 +150,14 @@ const EXERCISES = [
   { name: '家事', icon: '🧹', mets: 3.0 },
   { name: 'その他', icon: '💪', mets: 4.0 },
 ];
-const exInfo = (name) => EXERCISES.find((e) => e.name === name) ?? EXERCISES.at(-1);
+// 一覧 + AIで調べて覚えた運動（state.customExercises）
+const CUSTOM_EX = '__custom__';
+const allExercises = () => [...EXERCISES.slice(0, -1), ...(state.customExercises ?? []).map((c) => ({ icon: '✨', ...c })), EXERCISES.at(-1)];
+const findExercise = (name) => {
+  const k = normFood(name);
+  return allExercises().find((e) => normFood(e.name) === k) ?? null;
+};
+const exInfo = (name) => findExercise(name) ?? EXERCISES.at(-1);
 function exKcal(name, minutes) {
   const kg = latestWeight()?.kg ?? 60;
   return Math.round(exInfo(name).mets * kg * (minutes / 60) * 1.05);
@@ -1258,6 +1266,7 @@ function mergeState(local, remote) {
       weights: mergeList(local.weights, remote.weights, (x) => x.date, 'w:'),
       meals: mergeList(local.meals, remote.meals, (x) => x.id, 'm:'),
       exercises: mergeList(local.exercises, remote.exercises, (x) => x.id, 'x:'),
+      customExercises: mergeList(local.customExercises, remote.customExercises, (x) => x.name, 'ce:'),
       body: mergeList(local.body, remote.body, (x) => x.id, 'b:'),
       favorites: mergeList(local.favorites, remote.favorites, (x) => x.name, 'f:'),
       habits: mergeMap(local.habits, remote.habits),
@@ -1329,6 +1338,7 @@ function buildDelta(since) {
     weights: pick(state.weights),
     meals: pick(state.meals).map(({ photo, ...m }) => m),
     exercises: pick(state.exercises),
+    customExercises: pick(state.customExercises),
     favorites: pick(state.favorites),
     body: pick(state.body),
     habits: pickMap(state.habits),
@@ -1635,23 +1645,93 @@ document.addEventListener('click', (e) => {
 $('#fav-edit').addEventListener('click', () => { favEditing = !favEditing; renderFavs(); });
 
 // 運動
-$('#ex-type').innerHTML = EXERCISES.map((e) => `<option value="${e.name}">${e.icon} ${e.name}</option>`).join('');
-const updateExPlaceholder = () => {
-  const min = numOf('#ex-min');
-  $('#ex-kcal').placeholder = min ? `約${exKcal($('#ex-type').value, min)}kcal` : 'kcal（自動）';
+function renderExTypes() {
+  const cur = $('#ex-type').value;
+  $('#ex-type').innerHTML = allExercises().map((e) => `<option value="${esc(e.name)}">${e.icon} ${esc(e.name)}</option>`).join('')
+    + `<option value="${CUSTOM_EX}">✏️ リストにない運動（AIで計算）</option>`;
+  if (cur && [...$('#ex-type').options].some((o) => o.value === cur)) $('#ex-type').value = cur;
+}
+// 選んだ運動（リストにない運動なら入力された名前）
+const exChoice = () => {
+  if ($('#ex-type').value !== CUSTOM_EX) return { name: $('#ex-type').value, known: true };
+  const name = $('#ex-custom').value.trim();
+  const hit = name ? findExercise(name) : null;
+  return hit ? { name: hit.name, known: true } : { name, known: false };
 };
-$('#ex-type').addEventListener('change', updateExPlaceholder);
+// カロリーを手入力したら「1分あたり」で覚え、時間を変えると掛け算し直す
+let exPerMin = null;
+const updateExPlaceholder = () => {
+  const custom = $('#ex-type').value === CUSTOM_EX;
+  $('#ex-custom').hidden = !custom;
+  const min = numOf('#ex-min'), c = exChoice();
+  if (exPerMin != null && min) { if ($('#ex-kcal') !== document.activeElement) $('#ex-kcal').value = Math.round(exPerMin * min); return; }
+  $('#ex-kcal').placeholder = !min ? 'kcal（自動）' : c.known ? `約${exKcal(c.name, min)}kcal` : 'AIで計算';
+};
+$('#ex-type').addEventListener('change', () => { exPerMin = null; $('#ex-kcal').value = ''; updateExPlaceholder(); if ($('#ex-type').value === CUSTOM_EX) $('#ex-custom').focus(); });
+$('#ex-custom').addEventListener('input', updateExPlaceholder);
 $('#ex-min').addEventListener('input', updateExPlaceholder);
-$('#ex-form').addEventListener('submit', (e) => {
+$('#ex-kcal').addEventListener('input', () => {
+  const v = toNum($('#ex-kcal').value, true), min = numOf('#ex-min');
+  exPerMin = v != null && min ? v / min : null;
+});
+const EX_SCHEMA = {
+  type: 'object',
+  properties: {
+    name: { type: 'string', description: '運動名（日本語・短く）' },
+    mets: { type: 'number', description: 'この運動の一般的な強度（METs）' },
+    note: { type: 'string', description: '想定した強度の説明（30字以内）' },
+  },
+  required: ['name', 'mets', 'note'],
+  additionalProperties: false,
+};
+async function exMetsByAI(name) {
+  const out = await aiJSON({
+    schema: EX_SCHEMA,
+    system: 'あなたは運動指導の専門家です。国立健康・栄養研究所「改訂版 身体活動のメッツ表」やCompendium of Physical Activitiesを基準に、運動の一般的な強度（METs）を答えます。',
+    text: `次の運動の一般的な強度（METs）を答えてください: ${name}`,
+  });
+  if (!(out.mets > 0 && out.mets < 25)) throw new Error('強度を推定できませんでした');
+  return out;
+}
+$('#ex-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const name = $('#ex-type').value;
+  const c = exChoice(), st = $('#ex-status');
+  if (!c.name) { toast('運動の名前を入力してください'); $('#ex-custom').focus(); return; }
   const minutes = readNum('#ex-min', '運動時間（分）', 1, 1440, { required: true }); if (minutes === undefined) return;
   const kcalIn = readNum('#ex-kcal', '消費カロリー', 0, 10000); if (kcalIn === undefined) return;
-  const kcal = kcalIn ?? exKcal(name, minutes);
-  state.exercises.push({ id: crypto.randomUUID(), date: mealDay, name, minutes, kcal, at: Date.now() });
-  save(); $('#ex-min').value = ''; $('#ex-kcal').value = ''; updateExPlaceholder(); renderMeal();
-  toast(`${name} ${minutes}分（${kcal}kcal）を記録しました`);
+  let kcal = kcalIn, learned = null;
+  if (kcal == null && c.known) kcal = exKcal(c.name, minutes);
+  const kg = latestWeight()?.kg ?? 60;
+  if (!c.known) {
+    if (kcal != null) {
+      // 自分で入れたカロリーから強度を逆算して覚える
+      learned = { name: c.name, mets: Math.round((kcal / (kg * (minutes / 60) * 1.05)) * 10) / 10 };
+    } else {
+      if (!aiReady()) { st.textContent = 'リストにない運動は、AIのAPIキーを設定するか、kcalを入力してください'; return; }
+      const btn = $('#ex-form button[type=submit]'); btn.disabled = true;
+      st.textContent = `「${c.name}」の消費カロリーをAIで計算中…`;
+      try {
+        const ai = await exMetsByAI(c.name);
+        learned = { name: c.name, mets: ai.mets, note: ai.note };
+        kcal = Math.round(ai.mets * kg * (minutes / 60) * 1.05);
+      } catch (err) { console.error(err); st.textContent = apiErrorText(err); return; }
+      finally { btn.disabled = false; }
+    }
+  }
+  if (learned) {
+    // 次からはリストに出るようにする
+    state.customExercises = [...(state.customExercises ?? []).filter((x) => normFood(x.name) !== normFood(learned.name)), { ...learned, at: Date.now() }];
+  }
+  state.exercises.push({ id: crypto.randomUUID(), date: mealDay, name: c.name, minutes, kcal, at: Date.now() });
+  save();
+  st.textContent = learned ? `「${c.name}」は強度 ${learned.mets} METs${learned.note ? `（${learned.note}）` : ''}で計算しました。次からはリストから選べます。` : '';
+  $('#ex-min').value = ''; $('#ex-kcal').value = ''; $('#ex-custom').value = ''; exPerMin = null;
+  renderExTypes();
+  if (learned) $('#ex-type').value = learned.name;
+  updateExPlaceholder(); renderMeal();
+  toast(`${c.name} ${minutes}分（${kcal}kcal）を記録しました`);
 });
+renderExTypes();
 
 // アドバイス・レポート
 $('#advice-btn').addEventListener('click', askAdvice);
@@ -1730,8 +1810,17 @@ $('#m-rows').addEventListener('input', (e) => {
   }
   if (k === 'qty') { r.qtyTouched = true; const q = toNum(e.target.value); r.qty = q > 0 ? q : 1; if (!r.manual) r.kcal = rowKcal(r); }
   if (k === 'kcal') {
+    // 手入力したカロリーは「今の数量の分」とみなし、1単位あたりの値にして覚える。以後は数量を変えると自動で掛け算する
     const v = toNum(e.target.value, true);
-    if (v == null) { r.manual = false; r.kcal = rowKcal(r); } else { r.manual = true; r.kcal = v; }
+    if (v == null) { r.manual = false; applyLookup(r); }
+    else {
+      const prev = r.info, unitKcal = v / (r.qty || 1), k2 = prev?.unitKcal > 0 ? unitKcal / prev.unitKcal : null;
+      const sc = (x) => (x != null && k2 != null ? x * k2 : null);
+      const unit = prev?.unit || '1人前';
+      r.info = { unit, unitKcal, unitP: sc(prev?.unitP), unitF: sc(prev?.unitF), unitC: sc(prev?.unitC), qty: r.qty, src: 'manual', partial: false,
+        label: `✏️手入力（${unit}あたり ${Math.round(unitKcal)}kcal。数量を変えると自動で計算します）` };
+      r.manual = false; r.kcal = v;
+    }
   }
   updateMRow(Number(ri));
 });
@@ -1951,6 +2040,88 @@ window.addEventListener('resize', () => {
 });
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js');
+// ===== 歩数計（アプリを開いている間、加速度センサーで歩数を数える） =====
+// ブラウザのアプリは閉じている間は動けないため、数えられるのは画面を開いている間だけ
+const PEDO_KEY = 'diet-pedo-on'; // この端末だけの設定（同期しない）
+const pedo = { on: false, smooth: 9.8, base: 9.8, above: false, last: -1e9, streak: 0, session: 0, unsaved: 0, got: false, wake: null, uiTimer: null };
+function renderPedo() {
+  const btn = $('#pedo-btn'); if (!btn) return;
+  btn.textContent = pedo.on ? '⏸ 歩数計をオフ' : '👣 歩数計をオン';
+  btn.classList.toggle('on', pedo.on);
+  if (pedo.on && pedo.got) $('#pedo-status').textContent = `数えています（今回 ${pedo.session.toLocaleString()}歩）。画面を開いたままにしてください`;
+  else if (pedo.on) $('#pedo-status').textContent = '数えています。画面を開いたままにしてください';
+}
+function addSteps(n) {
+  const d = today(), h = habit(d);
+  state.habits[d] = { ...h, steps: (h.steps ?? 0) + n, at: Date.now() };
+  pedo.session += n; pedo.unsaved += n;
+  if (pedo.unsaved >= 10) { save(); pedo.unsaved = 0; }
+  // 画面の更新は0.5秒に1回まで
+  if (!pedo.uiTimer) pedo.uiTimer = setTimeout(() => { pedo.uiTimer = null; if (currentView === 'home') renderHabits(); renderPedo(); }, 500);
+}
+function onMotion(e) {
+  const a = e.accelerationIncludingGravity;
+  if (!a || a.x == null) return;
+  pedo.got = true;
+  const m = Math.hypot(a.x, a.y, a.z);
+  pedo.smooth = pedo.smooth * 0.75 + m * 0.25; // 細かい揺れをならす
+  pedo.base = pedo.base * 0.97 + m * 0.03;     // 重力分（ゆっくり追従）
+  const v = pedo.smooth - pedo.base, now = e.timeStamp || performance.now();
+  if (!pedo.above && v > 1.0 && now - pedo.last > 280) {
+    pedo.above = true;
+    if (now - pedo.last > 2000) pedo.streak = 0; // 2秒以上空いたら歩行の途切れ
+    pedo.last = now; pedo.streak++;
+    // 4歩続いて初めて歩行とみなす（スマホを置いた・振った等の単発の揺れは数えない）
+    if (pedo.streak === 4) addSteps(4); else if (pedo.streak > 4) addSteps(1);
+  } else if (pedo.above && v < 0.3) pedo.above = false;
+}
+async function keepScreenOn() {
+  try { if (pedo.on && 'wakeLock' in navigator && !pedo.wake) { pedo.wake = await navigator.wakeLock.request('screen'); pedo.wake.addEventListener('release', () => { pedo.wake = null; }); } } catch { /* 使えない端末もある */ }
+}
+async function pedoStart(fromUser) {
+  if (typeof DeviceMotionEvent === 'undefined') { $('#pedo-status').textContent = 'この端末・ブラウザでは歩数計を使えません'; return; }
+  if (typeof DeviceMotionEvent.requestPermission === 'function') { // iPhone は許可が必要
+    if (!fromUser) return;
+    try { if (await DeviceMotionEvent.requestPermission() !== 'granted') { $('#pedo-status').textContent = 'センサーの使用が許可されませんでした'; return; } }
+    catch { return; }
+  }
+  if (pedo.on) return;
+  pedo.on = true; pedo.got = false; pedo.session = 0; pedo.streak = 0; pedo.last = -1e9;
+  window.addEventListener('devicemotion', onMotion);
+  localStorage.setItem(PEDO_KEY, '1');
+  await keepScreenOn();
+  renderPedo();
+  setTimeout(() => { if (pedo.on && !pedo.got) $('#pedo-status').textContent = 'センサーの値が届きません。この端末では歩数計を使えない可能性があります'; }, 3000);
+}
+function pedoStop() {
+  pedo.on = false;
+  window.removeEventListener('devicemotion', onMotion);
+  localStorage.removeItem(PEDO_KEY);
+  pedo.wake?.release().catch(() => {}); pedo.wake = null;
+  if (pedo.unsaved) { save(); pedo.unsaved = 0; }
+  $('#pedo-status').textContent = pedo.session ? `今回 ${pedo.session.toLocaleString()}歩を今日の歩数に足しました` : 'アプリを開いている間、スマホのセンサーで歩数を数えて今日の歩数に足します';
+  renderPedo();
+}
+$('#pedo-btn').addEventListener('click', () => (pedo.on ? pedoStop() : pedoStart(true)));
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { if (pedo.unsaved) { save(); pedo.unsaved = 0; } }
+  else keepScreenOn(); // 戻ってきたら画面の点灯を再び保つ
+});
+// 前回オンにしていたら、開いたときに自動で再開（Androidは許可不要）
+if (localStorage.getItem(PEDO_KEY)) pedoStart(false);
+
+// ===== 外部アプリからの歩数取り込み: ?steps=1234(&date=YYYY-MM-DD) =====
+(() => {
+  const q = new URLSearchParams(location.search);
+  if (!q.has('steps')) return;
+  const n = toNum(q.get('steps'), true), d = q.get('date') || today();
+  history.replaceState(null, '', location.pathname); // 再読み込みで二重に取り込まない
+  if (n == null || n < 0 || n > 200000 || !/^\d{4}-\d{2}-\d{2}$/.test(d)) { toast('歩数を取り込めませんでした'); return; }
+  setHabit(d, 'steps', Math.round(n));
+  toast(`${md(d)} の歩数 ${Math.round(n).toLocaleString()}歩を取り込みました`);
+})();
+$('#steps-url').textContent = `${location.origin}${location.pathname}?steps=1234`;
+
 // 目標だけ設定して体重の記録がまだない場合は、開始体重を記録として入れる（以前の版で設定した人向け）
 if (state.goal && !state.weights.length && syncGoalWeight()) save();
 go('home');
